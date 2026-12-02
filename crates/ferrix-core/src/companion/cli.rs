@@ -1668,6 +1668,39 @@ pub async fn handle_text_cli<W: TextSink>(
             let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetTime(epoch));
             let _ = sender.send( b"  -> OK (Clock synchronized)\r\n").await;
         }
+        "get tz.offset" => {
+            let tz = crate::state::tz_offset_hours();
+            let q = tz * 4.0;
+            let qi = q as i32;
+            let mut hours: heapless::String<12> = heapless::String::new();
+            if q == (qi as f32) && (qi & 1) != 0 {
+                let _ = write!(hours, "{:.2}", tz);
+            } else {
+                let _ = write!(hours, "{:.1}", tz);
+                if hours.as_str() == "-0.0" {
+                    hours.clear();
+                    let _ = hours.push_str("0.0");
+                }
+            }
+            let mut s: heapless::String<32> = heapless::String::new();
+            let _ = write!(s, "  -> > {}\r\n", hours.as_str());
+            let _ = sender.send(s.as_bytes()).await;
+        }
+        s if s == "set tz.offset" || s.starts_with("set tz.offset ") => {
+            let arg = s["set tz.offset".len()..].trim();
+            match arg.parse::<f32>().ok().filter(|&v| is_valid_tz_offset(v)) {
+                Some(hours) => {
+                    crate::state::set_tz_offset_hours(hours);
+                    host.request_save_config();
+                    let _ = sender.send(b"  -> OK\r\n").await;
+                }
+                None => {
+                    let _ = sender
+                        .send(b"  -> Error, must be from -12 to +14\r\n")
+                        .await;
+                }
+            }
+        }
         "channels" | "channel" => {
             let mut buf: heapless::String<256> = heapless::String::new();
             let _ = write!(buf, "Channels:\r\n");
@@ -1712,7 +1745,7 @@ pub async fn handle_text_cli<W: TextSink>(
             let _ = sender.send( b"  -> OK (Config saved to flash)\r\n").await;
         }
         "help" => {
-            let _ = sender.send( b"  -> Commands:\r\n  ->   Identity: get/set name, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, gps advert, get/set time, channels\r\n  ->   System:   save, ver, board, get/set leds, get/set sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-gps, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot\r\n").await;
+            let _ = sender.send( b"  -> Commands:\r\n  ->   Identity: get/set name, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, gps advert, get/set time, get/set tz.offset, channels\r\n  ->   System:   save, ver, board, get/set leds, get/set sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-gps, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot\r\n").await;
         }
         _ => {
             let _ = sender.send( b"  -> Unknown command\r\n").await;
@@ -2188,5 +2221,69 @@ mod tests {
         assert!(full.contains("\"ext\":\"io_error\""), "unexpected: {full}");
         QSPI_ID.store(0, Relaxed);
         QSPI_STATUS.store(0, Relaxed);
+    }
+
+    #[test]
+    fn tz_offset_cli_commands() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::state::set_tz_offset_hours(0.0);
+        crate::state::set_device_time(1_800_000_000);
+        let host = MaxHost { vectors: false };
+
+        let (_, got) = stats_reply("get tz.offset", &host);
+        assert_eq!(got, "XX|> 0.0");
+
+        let (_, got) = stats_reply("set tz.offset 5.75", &host);
+        assert_eq!(got, "XX|OK");
+        assert_eq!(crate::state::tz_offset_hours(), 5.75);
+
+        let (_, got) = stats_reply("get tz.offset", &host);
+        assert_eq!(got, "XX|> 5.75");
+
+        let (_, got) = stats_reply("set tz.offset -3.5", &host);
+        assert_eq!(got, "XX|OK");
+        assert_eq!(crate::state::tz_offset_hours(), -3.5);
+
+        let (_, got) = stats_reply("get tz.offset", &host);
+        assert_eq!(got, "XX|> -3.5");
+
+        // Arbitrary decimal offsets in -12..=14 are accepted (matching upstream MeshCore).
+        let (_, got) = stats_reply("set tz.offset 5.3", &host);
+        assert_eq!(got, "XX|OK");
+        assert_eq!(crate::state::tz_offset_hours(), 5.3);
+        let (_, got) = stats_reply("get tz.offset", &host);
+        assert_eq!(got, "XX|> 5.3");
+
+        // Device clock stays UTC regardless of display timezone offset.
+        let (_, clk) = stats_reply("clock", &host);
+        let epoch: u32 = clk.strip_prefix("XX|").unwrap().parse().unwrap();
+        assert!(epoch >= 1_800_000_000 && epoch < 1_800_000_060);
+
+        // Out-of-range and malformed inputs leave the stored value untouched.
+        let (_, got) = stats_reply("set tz.offset 15", &host);
+        assert_eq!(got, "XX|Error, must be from -12 to +14");
+        assert_eq!(crate::state::tz_offset_hours(), 5.3);
+
+        let (_, got) = stats_reply("set tz.offset -12.25", &host);
+        assert_eq!(got, "XX|Error, must be from -12 to +14");
+
+        let (_, got) = stats_reply("set tz.offset bogus", &host);
+        assert_eq!(got, "XX|Error, must be from -12 to +14");
+
+        let (_, got) = stats_reply("set tz.offset", &host);
+        assert_eq!(got, "XX|Error, must be from -12 to +14");
+
+        // Tiny negative offset rounds to 0.0 rather than -0.0.
+        let (_, got) = stats_reply("set tz.offset -0.04", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get tz.offset", &host);
+        assert_eq!(got, "XX|> 0.0");
+
+        // Reset to 0 (UTC).
+        let (_, got) = stats_reply("set tz.offset 0", &host);
+        assert_eq!(got, "XX|OK");
+        assert_eq!(crate::state::tz_offset_hours(), 0.0);
+        let (_, got) = stats_reply("get tz.offset", &host);
+        assert_eq!(got, "XX|> 0.0");
     }
 }

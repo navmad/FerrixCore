@@ -108,7 +108,8 @@ Commands work over **USB serial** (plain text terminal) or from a companion app'
 
 | Command | Arguments | What it does |
 |---|---|---|
-| `get time` / `set time <epoch>` | Unix timestamp (seconds) | Gets or sets the device clock. |
+| `get time` / `set time <epoch>` | Unix timestamp (seconds) | Gets or sets the device clock (always UTC). |
+| `get tz.offset` / `set tz.offset <-12..14>` | Decimal hours from UTC (`-12` to `+14`, e.g. `-5`, `5.5`, `5.75`) | Gets or sets the display-only timezone offset for the on-device clock and inbox timestamps (default `0.0`). The RTC, `clock`, `time`, and protocol timestamps stay UTC. |
 | `clock sync` | — | Acknowledges a clock sync check (`OK`). |
 | `get battery` | — | Prints battery voltage (mV) and estimated percentage. |
 | `get sound` / `set sound <on\|off>` | `on`/`off` *(Ferrix)* | Gets or toggles the passive buzzer. |

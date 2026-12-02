@@ -370,6 +370,43 @@ pub fn set_persist_messages(enabled: bool) -> bool {
     PERSIST_MESSAGES.swap(enabled, Ordering::AcqRel) != enabled
 }
 
+/// Display-only timezone offset in decimal hours from UTC (`-12.0..=14.0`,
+/// default `0.0` = UTC), stored as `f32::to_bits()`.
+static TZ_OFFSET_BITS: AtomicU32 = AtomicU32::new(0);
+
+pub fn is_valid_tz_offset(hours: f32) -> bool {
+    hours.is_finite() && (-12.0..=14.0).contains(&hours)
+}
+
+fn sanitize_tz_offset(hours: f32) -> f32 {
+    if !is_valid_tz_offset(hours) || hours == 0.0 {
+        0.0
+    } else {
+        hours
+    }
+}
+
+pub fn tz_offset_hours() -> f32 {
+    sanitize_tz_offset(f32::from_bits(TZ_OFFSET_BITS.load(Ordering::Relaxed)))
+}
+
+pub fn set_tz_offset_hours(hours: f32) {
+    TZ_OFFSET_BITS.store(sanitize_tz_offset(hours).to_bits(), Ordering::Relaxed);
+}
+
+/// Format a UTC Unix epoch as local `HH:MM` using the display timezone offset.
+pub fn format_local_hhmm(epoch: u64) -> heapless::String<8> {
+    use core::fmt::Write;
+    const SECS_PER_DAY: i32 = 86_400;
+    let utc_day_secs = (epoch % (SECS_PER_DAY as u64)) as i32;
+    let s = tz_offset_hours() * 3600.0;
+    let offset_secs = if s < 0.0 { s - 0.5 } else { s + 0.5 } as i32;
+    let secs = (utc_day_secs + offset_secs).rem_euclid(SECS_PER_DAY) as u32;
+    let mut out = heapless::String::new();
+    let _ = write!(out, "{:02}:{:02}", secs / 3600, (secs % 3600) / 60);
+    out
+}
+
 pub const DEFAULT_PUBLIC_SECRET: [u8; 16] = [
     0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72,
 ];
@@ -932,5 +969,29 @@ mod tests {
         DISCOVERED_CONTACTS.lock(|c| {
             *c.borrow_mut() = saved;
         });
+    }
+
+    #[test]
+    fn tz_offset_and_format_local_hhmm() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let midnight = (1_800_000_000u64 / 86_400) * 86_400;
+
+        for bad in [f32::NAN, f32::INFINITY, -13.0, 15.0, -0.0] {
+            set_tz_offset_hours(bad);
+            assert_eq!(tz_offset_hours().to_bits(), 0.0f32.to_bits());
+        }
+
+        set_tz_offset_hours(-5.0);
+        assert_eq!(format_local_hhmm(midnight + 3600).as_str(), "20:00");
+        set_tz_offset_hours(5.75);
+        assert_eq!(
+            format_local_hhmm(midnight + 23 * 3600 + 30 * 60).as_str(),
+            "05:15"
+        );
+        set_tz_offset_hours(14.0);
+        assert_eq!(format_local_hhmm(u64::MAX).len(), 5);
+        set_tz_offset_hours(-12.0);
+        assert_eq!(format_local_hhmm(0).as_str(), "12:00");
+        set_tz_offset_hours(0.0);
     }
 }
