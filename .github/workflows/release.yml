@@ -23,8 +23,10 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: Swatinem/rust-cache@v2
+
       - name: Run host unit tests
-        run: ./tools/build.sh test
+        run: ./tools/build.sh test --locked
 
   build:
     name: Build ${{ matrix.firmware }}
@@ -54,6 +56,8 @@ jobs:
           targets: ${{ matrix.target }}
           components: llvm-tools
 
+      - uses: Swatinem/rust-cache@v2
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -80,6 +84,7 @@ jobs:
           VER="${VER#V}"
           VER="${VER%-ferrix}"
           echo "RELEASE_TAG=v${VER}" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
           echo "Resolved release tag: v${VER}"
 
       - name: Build ${{ matrix.firmware }} UF2 and DFU ZIP
@@ -87,7 +92,7 @@ jobs:
           DEFMT_LOG: off
         run: |
           ELF="target/${{ matrix.target }}/release/${{ matrix.pkg }}"
-          cargo build -p "${{ matrix.pkg }}" --target "${{ matrix.target }}" --release
+          cargo build --locked -p "${{ matrix.pkg }}" --target "${{ matrix.target }}" --release
           python3 tools/check_task_arena.py "$ELF"
           OBJCOPY="$(find "$(rustc --print sysroot)" -name llvm-objcopy | head -n 1)"
           if [ -z "$OBJCOPY" ]; then
