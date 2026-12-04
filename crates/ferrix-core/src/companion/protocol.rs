@@ -1396,9 +1396,14 @@ impl<'a> CompanionNode<'a> {
                     let mut time_bytes = [0u8; 4];
                     time_bytes.copy_from_slice(&payload[1..5]);
                     let epoch = u32::from_le_bytes(time_bytes);
-                    if epoch >= crate::state::get_device_time() {
+                    if epoch != 0 {
+                        let prev = crate::state::get_device_time();
                         self.epoch_time = epoch as u64;
                         crate::state::set_device_time(epoch);
+                        if prev == 0 || epoch.abs_diff(prev) >= 60 {
+                            let _ = crate::command::USB_COMMAND_CHANNEL
+                                .try_send(crate::command::UsbCommand::SetTime(epoch as u64));
+                        }
                         ok = true;
                     }
                 }
@@ -4228,7 +4233,7 @@ mod tests {
     }
 
     #[test]
-    fn cmd_get_stats_packets_and_set_device_time_monotonic() {
+    fn cmd_get_stats_packets_and_set_device_time() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut node = CompanionNode::new("n", "b", 0, [1u8; 32], [2u8; 64], &TestHost);
 
@@ -4394,15 +4399,30 @@ mod tests {
         }));
         assert_eq!(resp.as_slice(), &[RESP_CODE_ERR, ERR_ILLEGAL_ARG]);
 
+        drain_usb_commands();
         crate::state::set_device_time(1_700_000_100);
         let mut set_time = [CMD_SET_DEVICE_TIME, 0, 0, 0, 0];
-        set_time[1..5].copy_from_slice(&1_700_000_050u32.to_le_bytes());
+        // Epoch 0 is rejected.
         resp.clear();
         poll_sync(node.handle_command(&set_time, |r| {
             let _ = resp.extend_from_slice(r);
         }));
         assert_eq!(resp.as_slice(), &[RESP_CODE_ERR, ERR_ILLEGAL_ARG]);
 
+        // Stepping backward (< 60s) is accepted without forcing an e-paper redraw.
+        set_time[1..5].copy_from_slice(&1_700_000_050u32.to_le_bytes());
+        resp.clear();
+        poll_sync(node.handle_command(&set_time, |r| {
+            let _ = resp.extend_from_slice(r);
+        }));
+        assert_eq!(resp.as_slice(), &[RESP_CODE_OK]);
+        assert!(
+            crate::state::get_device_time() >= 1_700_000_050
+                && crate::state::get_device_time() < 1_700_000_100
+        );
+        assert!(crate::command::USB_COMMAND_CHANNEL.try_receive().is_err());
+
+        // Stepping by >= 60s notifies the UI loop to redraw immediately.
         set_time[1..5].copy_from_slice(&1_700_000_200u32.to_le_bytes());
         resp.clear();
         poll_sync(node.handle_command(&set_time, |r| {
@@ -4410,6 +4430,10 @@ mod tests {
         }));
         assert_eq!(resp.as_slice(), &[RESP_CODE_OK]);
         assert!(crate::state::get_device_time() >= 1_700_000_200);
+        assert!(matches!(
+            crate::command::USB_COMMAND_CHANNEL.try_receive(),
+            Ok(crate::command::UsbCommand::SetTime(1_700_000_200))
+        ));
     }
 
     #[test]

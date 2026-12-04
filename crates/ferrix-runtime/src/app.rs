@@ -289,6 +289,7 @@ struct UiSnapshot {
     page: u8,
     battery_pct: u8,
     time_synced: bool,
+    tz_offset_bits: u32,
     msg_len: usize,
     msg_epoch: u32,
     ble_connected: bool,
@@ -355,6 +356,7 @@ impl UiSnapshot {
             page: node.current_page,
             battery_pct: node.battery_percentage,
             time_synced: node.epoch_time > 1_700_000_000,
+            tz_offset_bits: tz_offset_hours().to_bits(),
             msg_len,
             msg_epoch,
             ble_connected: BLE_CONNECTED.load(core::sync::atomic::Ordering::Relaxed),
@@ -389,6 +391,7 @@ impl UiSnapshot {
         if self.page != prev.page
             || self.battery_pct != prev.battery_pct
             || self.time_synced != prev.time_synced
+            || self.tz_offset_bits != prev.tz_offset_bits
         {
             return true;
         }
@@ -1596,8 +1599,9 @@ pub async fn run<B: AppBoard, R: LoraRadio>(
                         last_render_at.elapsed() >= Duration::from_secs(LIVE_PAGE_REFRESH_COOLDOWN_SECS);
                     snapshot.differs_on_visible_page(&last_snapshot, cooldown_elapsed)
                 } else {
-                    // Keep unread/inbox responsive between longer periodic intervals.
-                    snapshot.page <= 1 && snapshot.message_changed(&last_snapshot)
+                    // Keep unread/inbox and timezone changes responsive between longer periodic intervals.
+                    snapshot.tz_offset_bits != last_snapshot.tz_offset_bits
+                        || (snapshot.page <= 1 && snapshot.message_changed(&last_snapshot))
                 };
                 if needs_render {
                     if board.render(node, &ui, false) {
@@ -1638,6 +1642,7 @@ mod tests {
             page: 0,
             battery_pct: 85,
             time_synced: true,
+            tz_offset_bits: 0.0f32.to_bits(),
             msg_len: 0,
             msg_epoch: 0,
             ble_connected: false,
@@ -1672,6 +1677,11 @@ mod tests {
         let mut bat = base;
         bat.battery_pct = 84;
         assert!(bat.differs_on_visible_page(&base, false));
+
+        // Timezone change affects every page (top bar) immediately.
+        let mut tz = base;
+        tz.tz_offset_bits = (-8.0f32).to_bits();
+        assert!(tz.differs_on_visible_page(&base, false));
 
         // BLE connect triggers on page 0 (MESH), ignored on page 3 (RADIO).
         let mut ble = base;

@@ -36,7 +36,7 @@ pub static CONFIG_SAVES: core::sync::atomic::AtomicU32 =
 pub static CONFIG_ERASES: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
-const SETTINGS_RECORD_SIZE: usize = 192;
+const SETTINGS_RECORD_SIZE: usize = 196;
 const LEGACY_SETTINGS_V1_SIZE: usize = 188;
 const CHANNEL_RECORD_SIZE: usize = 52;
 
@@ -76,6 +76,8 @@ struct SettingsRecord {
     radio_bw_khz: u32,
     display_refresh_interval_secs: u16,
     persist_messages: u8,
+    /// Display timezone offset in decimal hours from UTC (`-12.0..=14.0`).
+    tz_offset_hours: f32,
 }
 
 impl SettingsRecord {
@@ -115,6 +117,7 @@ impl SettingsRecord {
         buf[188..190].copy_from_slice(&self.display_refresh_interval_secs.to_le_bytes());
         buf[190] = self.persist_messages;
         // 191: _pad = 0
+        buf[192..196].copy_from_slice(&self.tz_offset_hours.to_le_bytes());
         buf
     }
 
@@ -162,6 +165,7 @@ impl SettingsRecord {
             radio_bw_khz: u32::from_le_bytes(raw[184..188].try_into().ok()?),
             display_refresh_interval_secs: u16::from_le_bytes(raw[188..190].try_into().ok()?),
             persist_messages: raw[190],
+            tz_offset_hours: f32::from_le_bytes(raw[192..196].try_into().ok()?),
         })
     }
 }
@@ -444,6 +448,7 @@ pub fn init_config(
         crate::state::init_buzzer_enabled(cfg.ui_disabled_flags & 2 == 0);
         crate::state::init_display_refresh_interval_secs(cfg.display_refresh_interval_secs);
         crate::state::init_persist_messages(cfg.persist_messages != 0);
+        crate::state::set_tz_offset_hours(cfg.tz_offset_hours);
 
         crate::state::update_prefs(|p| {
             p.scope_name = cfg.flood_scope_name;
@@ -481,6 +486,7 @@ pub fn init_config(
         info!("Storage: No persistent config found; initializing defaults");
         crate::state::init_display_refresh_interval_secs(0);
         crate::state::init_persist_messages(false);
+        crate::state::set_tz_offset_hours(0.0);
         BLE_PIN.store(DEFAULT_BLE_PIN, core::sync::atomic::Ordering::Relaxed);
         let mut name = String::<32>::new();
         let _ = name.push_str(default_name);
@@ -556,6 +562,7 @@ fn assemble_settings() -> SettingsRecord {
         radio_bw_khz: bw,
         display_refresh_interval_secs: crate::state::display_refresh_interval_secs(),
         persist_messages: if crate::state::persist_messages() { 1 } else { 0 },
+        tz_offset_hours: crate::state::tz_offset_hours(),
     }
 }
 
@@ -619,7 +626,7 @@ mod tests {
     fn records_fit_the_scratch_buffer() {
         assert!(SETTINGS_RECORD_SIZE <= SCRATCH_SIZE);
         assert!(CHANNEL_RECORD_SIZE <= SCRATCH_SIZE);
-        assert_eq!(SETTINGS_RECORD_SIZE, 192);
+        assert_eq!(SETTINGS_RECORD_SIZE, 196);
         assert_eq!(CHANNEL_RECORD_SIZE, 52);
     }
 
@@ -656,6 +663,7 @@ mod tests {
             radio_bw_khz: 62_500,
             display_refresh_interval_secs: 300,
             persist_messages: 1,
+            tz_offset_hours: -3.5, // UTC-3:30
         };
         let bytes = rec.encode();
         assert_eq!(&bytes[0..4], &CONFIG_MAGIC.to_le_bytes());
@@ -663,6 +671,8 @@ mod tests {
         assert_eq!(&bytes[176..180], &654_321u32.to_le_bytes());
         assert_eq!(&bytes[188..190], &300u16.to_le_bytes());
         assert_eq!(bytes[190], 1);
+        assert_eq!(bytes[191], 0);
+        assert_eq!(&bytes[192..196], &(-3.5f32).to_le_bytes());
 
         let decoded = SettingsRecord::decode(&bytes).expect("decode current");
         assert_eq!(decoded.offgrid_home_freq, 910_525_000);
@@ -671,14 +681,21 @@ mod tests {
         assert_eq!(decoded.radio_bw_khz, 62_500);
         assert_eq!(decoded.display_refresh_interval_secs, 300);
         assert_eq!(decoded.persist_messages, 1);
+        assert_eq!(decoded.tz_offset_hours, -3.5);
 
-        // Legacy 188-byte v1 records decode with display_refresh_interval_secs == 0
-        // and persist_messages == 0 (RAM-only default).
+        // Legacy 192-byte v1 records keep persist_messages and default tz_offset_hours to 0.0.
+        let legacy_192 = SettingsRecord::decode(&bytes[..192]).expect("decode 192B v1");
+        assert_eq!(legacy_192.persist_messages, 1);
+        assert_eq!(legacy_192.tz_offset_hours, 0.0);
+
+        // Legacy 188-byte v1 records decode with display_refresh_interval_secs == 0,
+        // persist_messages == 0 (RAM-only default), and tz_offset_hours == 0.0 (UTC).
         let legacy = SettingsRecord::decode(&bytes[..LEGACY_SETTINGS_V1_SIZE]).expect("decode v1");
         assert_eq!(legacy.ble_pin, 654_321);
         assert_eq!(legacy.radio_bw_khz, 62_500);
         assert_eq!(legacy.display_refresh_interval_secs, 0);
         assert_eq!(legacy.persist_messages, 0);
+        assert_eq!(legacy.tz_offset_hours, 0.0);
 
         let ch = ChannelData {
             name: fixed_str::<32>("#mesh"),

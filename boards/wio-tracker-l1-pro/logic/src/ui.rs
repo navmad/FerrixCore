@@ -111,10 +111,7 @@ fn uptime_label() -> String<24> {
 }
 
 fn clock_label(ts: u32) -> String<8> {
-    let mut s: String<8> = String::new();
-    let secs = ts % 86_400;
-    let _ = write!(s, "{:02}:{:02}", secs / 3600, (secs % 3600) / 60);
-    s
+    ferrix_core::state::format_local_hhmm(ts as u64)
 }
 
 fn format_mhz(freq_hz: u32) -> String<12> {
@@ -213,8 +210,8 @@ fn draw_top_bar(page: u8, node: &CompanionNode<'_>, fb: &mut Framebuffer) {
     let hero = hero_style();
     let mut right: String<16> = String::new();
     if node.epoch_time > 1_700_000_000 {
-        let secs = (node.epoch_time % 86_400) as u32;
-        let _ = write!(right, "{:02}:{:02} ", secs / 3600, (secs % 3600) / 60);
+        let hhmm = ferrix_core::state::format_local_hhmm(node.epoch_time);
+        let _ = write!(right, "{} ", hhmm.as_str());
     }
     let _ = write!(right, "{}%", node.battery_percentage);
     draw_right(fb, right.as_str(), 0, hero, HERO_W);

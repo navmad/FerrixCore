@@ -101,6 +101,7 @@ fn reset_state() {
     state::BLE_CONNECTED.store(false, std::sync::atomic::Ordering::Relaxed);
     state::init_leds_disabled(false);
     state::set_buzzer_enabled(true);
+    state::set_tz_offset_hours(0.0);
     state::update_prefs(|p| *p = state::DEFAULT_PREFS);
     state::RADIO_TELEMETRY.lock(|t| {
         let mut t = t.borrow_mut();
@@ -609,4 +610,28 @@ fn signal_page_reflects_history() {
     render_page(4, &n, &ui, true, &mut without);
     assert_ne!(with_history.as_bytes(), without.as_bytes());
     assert!(lit_count(&with_history) > lit_count(&without));
+}
+
+#[test]
+fn tz_offset_shifts_displayed_clocks() {
+    let _g = serial();
+    let (n, ui) = seed_full();
+
+    // Render top bar (p0) and inbox timestamp (p1) at UTC.
+    let mut utc_p0 = Framebuffer::new();
+    let mut utc_p1 = Framebuffer::new();
+    render_page(0, &n, &ui, true, &mut utc_p0);
+    render_page(1, &n, &ui, true, &mut utc_p1);
+
+    // Apply UTC+5:45 (5.75 h): rendered clocks must change while `n.epoch_time` stays UTC.
+    state::set_tz_offset_hours(5.75);
+    let mut tz_p0 = Framebuffer::new();
+    let mut tz_p1 = Framebuffer::new();
+    render_page(0, &n, &ui, true, &mut tz_p0);
+    render_page(1, &n, &ui, true, &mut tz_p1);
+
+    assert_eq!(n.epoch_time, EPOCH);
+    assert_ne!(utc_p0.as_bytes(), tz_p0.as_bytes());
+    assert_ne!(utc_p1.as_bytes(), tz_p1.as_bytes());
+    state::set_tz_offset_hours(0.0);
 }
