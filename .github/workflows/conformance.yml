@@ -5,15 +5,6 @@ on:
   pull_request:
 
 jobs:
-  rust:
-    name: Rust vector tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Run meshcore-wire tests on the host
-        run: cargo test -p meshcore-wire --target x86_64-unknown-linux-gnu
-
   oracle:
     name: Oracle self-check and reproducibility
     runs-on: ubuntu-latest
@@ -40,16 +31,17 @@ jobs:
         with:
           targets: thumbv7em-none-eabihf
           components: llvm-tools
+      - uses: Swatinem/rust-cache@v2
       - name: Run workspace host tests and arena verifier self-test
-        run: ./tools/build.sh test
+        run: ./tools/build.sh test --locked
       - name: Build ThinkNode M1 release firmware and verify task arena fit
-        run: ./tools/build.sh thinknode-m1 build --release
+        run: ./tools/build.sh thinknode-m1 build --release --locked
       - name: Build ThinkNode M1 internal-storage firmware and verify task arena fit
-        run: ./tools/build.sh thinknode-m1 build --release --features internal-storage
+        run: ./tools/build.sh thinknode-m1 build --release --locked --features internal-storage
       - name: Build Wio Tracker L1 Pro release firmware and verify task arena fit
-        run: ./tools/build.sh wio-tracker-l1-pro build --release
+        run: ./tools/build.sh wio-tracker-l1-pro build --release --locked
       - name: Build Wio Tracker L1 Pro internal-storage firmware and verify task arena fit
-        run: ./tools/build.sh wio-tracker-l1-pro build --release --features internal-storage
+        run: ./tools/build.sh wio-tracker-l1-pro build --release --locked --features internal-storage
       - name: HIL smoke test scripts parse and report no device
         run: |
           python3 -I tools/hil/thinknode_smoke.py --self-test

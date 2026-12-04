@@ -1,21 +1,17 @@
 [package]
 name = "ferrix-thinknode-m1-companion"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 build = "build.rs"
-
-[[bin]]
-name = "ferrix"
-path = "src/main.rs"
 
 [features]
 default = []
 internal-storage = ["ferrix-thinknode-m1/internal-storage"]
 
 [dependencies]
-cortex-m-rt = "0.7"
-defmt-rtt = "0.4"
-embassy-executor = { version = "0.7", features = ["arch-cortex-m", "executor-thread", "executor-interrupt", "defmt", "task-arena-size-40960"] }
-ferrix-nrf52 = { path = "../../platforms/nrf52" }
-ferrix-role-companion = { path = "../../roles/companion" }
-ferrix-thinknode-m1 = { path = "../../boards/thinknode-m1" }
+cortex-m-rt.workspace = true
+defmt-rtt.workspace = true
+embassy-executor = { workspace = true, features = ["arch-cortex-m", "executor-thread", "defmt", "task-arena-size-40960"] }
+ferrix-nrf52.workspace = true
+ferrix-role-companion.workspace = true
+ferrix-thinknode-m1.workspace = true

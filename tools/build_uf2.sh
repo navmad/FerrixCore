@@ -38,11 +38,12 @@ cd "${ROOT_DIR}"
 CARGO_FLAGS=("--target" "${TARGET}")
 if [ "${PROFILE}" = "release" ]; then
     CARGO_FLAGS+=("--release")
+    export DEFMT_LOG="${DEFMT_LOG:-off}"
 fi
 
 cargo build -p "${pkg}" "${CARGO_FLAGS[@]}"
 
-ELF="${ROOT_DIR}/target/${TARGET}/${PROFILE}/ferrix"
+ELF="${ROOT_DIR}/target/${TARGET}/${PROFILE}/${pkg}"
 
 python3 "${SCRIPT_DIR}/check_task_arena.py" "${ELF}"
 

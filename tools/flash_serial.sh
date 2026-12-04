@@ -111,11 +111,12 @@ cd "${ROOT_DIR}"
 CARGO_FLAGS=("--target" "${TARGET}")
 if [ "${PROFILE}" = "release" ]; then
     CARGO_FLAGS+=("--release")
+    export DEFMT_LOG="${DEFMT_LOG:-off}"
 fi
 
 cargo build -p "${PKG}" "${CARGO_FLAGS[@]}"
 
-ELF="${ROOT_DIR}/target/${TARGET}/${PROFILE}/ferrix"
+ELF="${ROOT_DIR}/target/${TARGET}/${PROFILE}/${PKG}"
 HEX="${ROOT_DIR}/target/${TARGET}/${PROFILE}/ferrix-${BOARD}.hex"
 ZIP="${ROOT_DIR}/target/${TARGET}/${PROFILE}/ferrix-${BOARD}-dfu.zip"
 
