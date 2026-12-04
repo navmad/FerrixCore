@@ -84,7 +84,6 @@ if [[ "$action" == "hil" ]]; then
 fi
 
 if [[ "$action" == "build" ]]; then
-    cargo build -p "$pkg" --target "$target" "$@"
     profile="debug"
     prev=""
     for arg in "$@"; do
@@ -99,6 +98,10 @@ if [[ "$action" == "build" ]]; then
             prev="--profile"
         fi
     done
+    if [[ "$profile" == "release" ]]; then
+        export DEFMT_LOG="${DEFMT_LOG:-off}"
+    fi
+    cargo build -p "$pkg" --target "$target" "$@"
     elf="$script_dir/../target/$target/$profile/$pkg"
     if [[ -f "$elf" ]]; then
         python3 "$script_dir/check_task_arena.py" "$elf"

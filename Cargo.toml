@@ -45,12 +45,16 @@ codegen-units = 1
 debug = 2
 debug-assertions = true
 incremental = false
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 
-# Host tests link the std test harness; fat LTO on the dev profile hits the
-# macOS object-section limit for the core crate's large static state.
+# Host tests link the std test harness; use fast unoptimized incremental builds
+# instead of inheriting the size-optimized embedded dev profile (fat LTO also
+# hits the macOS object-section limit for the core crate's large static state).
 [profile.test]
+opt-level = 0
+codegen-units = 256
+incremental = true
 lto = "off"
 
 [profile.release]
@@ -58,5 +62,16 @@ codegen-units = 1
 debug = 2
 debug-assertions = false
 incremental = false
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
+
+# Ed25519/X25519/SHA2 are the main CPU hotspots on Cortex-M4F; keep them fast
+# while the rest of the firmware optimizes for flash size.
+[profile.release.package.curve25519-dalek]
+opt-level = 3
+
+[profile.release.package.ed25519-dalek]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3

@@ -83,6 +83,8 @@ jobs:
           echo "Resolved release tag: v${VER}"
 
       - name: Build ${{ matrix.firmware }} UF2 and DFU ZIP
+        env:
+          DEFMT_LOG: off
         run: |
           ELF="target/${{ matrix.target }}/release/${{ matrix.pkg }}"
           cargo build -p "${{ matrix.pkg }}" --target "${{ matrix.target }}" --release

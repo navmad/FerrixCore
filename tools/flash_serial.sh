@@ -111,6 +111,7 @@ cd "${ROOT_DIR}"
 CARGO_FLAGS=("--target" "${TARGET}")
 if [ "${PROFILE}" = "release" ]; then
     CARGO_FLAGS+=("--release")
+    export DEFMT_LOG="${DEFMT_LOG:-off}"
 fi
 
 cargo build -p "${PKG}" "${CARGO_FLAGS[@]}"
