@@ -1,25 +1,25 @@
 [package]
 name = "ferrix-nrf52"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 
 [dependencies]
-cortex-m = { version = "0.7", features = ["inline-asm"] }
-defmt = "0.3"
-embassy-executor = { version = "0.7", features = ["defmt"] }
-embassy-nrf = { version = "0.3", features = ["defmt", "nrf52840", "gpiote", "qspi-multiwrite-flash"] }
+cortex-m.workspace = true
+defmt.workspace = true
+embassy-executor = { workspace = true, features = ["defmt"] }
+embassy-nrf = { workspace = true, features = ["defmt", "nrf52840", "gpiote", "qspi-multiwrite-flash"] }
 nrf-pac = { version = "0.1", features = ["nrf52840"] }
 embassy-usb = { version = "0.4", features = ["defmt"] }
-embassy-sync = { version = "0.6", features = ["defmt"] }
-embassy-futures = { version = "0.1", features = ["defmt"] }
-embassy-time = { version = "0.4", features = ["defmt"] }
+embassy-sync.workspace = true
+embassy-futures.workspace = true
+embassy-time = { workspace = true, features = ["defmt"] }
 embedded-storage = "0.3"
-static_cell = "2.1"
-embedded-hal = "1.0"
-embedded-io-async = { version = "0.6", features = ["defmt-03"] }
-heapless = { version = "0.8", features = ["defmt-03"] }
-ferrix-core = { path = "../../crates/ferrix-core" }
-meshcore-wire = { path = "../../crates/meshcore-wire" }
-ferrix-runtime = { path = "../../crates/ferrix-runtime" }
-ferrix-l76k = { path = "../../drivers/gnss/l76k" }
-nrf-softdevice = { git = "https://github.com/embassy-rs/nrf-softdevice.git", rev = "5949a5b", features = ["nrf52840", "s140", "ble-peripheral", "ble-gatt-server", "ble-sec", "defmt", "critical-section-impl", "evt-max-size-512"] }
+static_cell.workspace = true
+embedded-hal.workspace = true
+embedded-io-async = { workspace = true, features = ["defmt-03"] }
+heapless = { workspace = true, features = ["defmt-03"] }
+ferrix-core.workspace = true
+meshcore-wire.workspace = true
+ferrix-runtime.workspace = true
+ferrix-l76k.workspace = true
+nrf-softdevice.workspace = true

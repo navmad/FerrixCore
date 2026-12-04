@@ -1,5 +1,5 @@
 [package]
 name = "ferrix-role-repeater"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 description = "MeshCore repeater role for Ferrix boards (placeholder)"

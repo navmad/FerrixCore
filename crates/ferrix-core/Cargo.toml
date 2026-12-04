@@ -1,22 +1,22 @@
 [package]
 name = "ferrix-core"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 build = "build.rs"
 
 [dependencies]
-meshcore-wire = { path = "../meshcore-wire" }
-ferrix-hal = { path = "../ferrix-hal" }
-heapless = { version = "0.8", features = ["defmt-03"] }
-defmt = "0.3"
-embassy-sync = { version = "0.6", features = ["defmt"] }
-embedded-storage-async = "0.4"
-sequential-storage = { version = "8", features = ["defmt"] }
-embassy-time = { version = "0.4", features = ["defmt"] }
+meshcore-wire.workspace = true
+ferrix-hal.workspace = true
+heapless = { workspace = true, features = ["defmt-03"] }
+defmt.workspace = true
+embassy-sync.workspace = true
+embedded-storage-async.workspace = true
+sequential-storage = { workspace = true, features = ["defmt"] }
+embassy-time = { workspace = true, features = ["defmt"] }
 
 [dev-dependencies]
 # Host tests lock the shared state through embassy-sync; the embedded build
 # gets its critical-section implementation from the nRF SoftDevice.
-critical-section = { version = "1", features = ["std"] }
+critical-section = { workspace = true, features = ["std"] }
 # Engine tests exercise queueing, which reads Instant::now().
-embassy-time = { version = "0.4", features = ["mock-driver"] }
+embassy-time = { workspace = true, features = ["mock-driver"] }

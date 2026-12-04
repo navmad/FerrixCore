@@ -1,12 +1,12 @@
 [package]
 name = "meshcore-wire"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 description = "MeshCore over-the-air wire protocol, crypto and payload codecs"
 publish = false
 
 [dependencies]
-heapless = "0.8"
+heapless.workspace = true
 sha2 = { version = "0.10", default-features = false }
 aes = "0.8"
 curve25519-dalek = { version = "4", default-features = false }
@@ -17,4 +17,4 @@ hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 futures = "0.3"
-sequential-storage = { version = "8", features = ["_test"] }
+sequential-storage = { workspace = true, features = ["_test"] }

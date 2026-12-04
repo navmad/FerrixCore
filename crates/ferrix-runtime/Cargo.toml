@@ -1,15 +1,15 @@
 [package]
 name = "ferrix-runtime"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 
 [dependencies]
-ferrix-core = { path = "../ferrix-core" }
-ferrix-hal = { path = "../ferrix-hal" }
-meshcore-wire = { path = "../meshcore-wire" }
-heapless = { version = "0.8", features = ["defmt-03"] }
-embassy-sync = { version = "0.6", features = ["defmt"] }
-embedded-storage-async = "0.4"
-embassy-futures = { version = "0.1", features = ["defmt"] }
-embassy-time = { version = "0.4", features = ["defmt"] }
-defmt = "0.3"
+ferrix-core.workspace = true
+ferrix-hal.workspace = true
+meshcore-wire.workspace = true
+heapless = { workspace = true, features = ["defmt-03"] }
+embassy-sync.workspace = true
+embedded-storage-async.workspace = true
+embassy-futures.workspace = true
+embassy-time = { workspace = true, features = ["defmt"] }
+defmt.workspace = true

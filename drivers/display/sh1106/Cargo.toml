@@ -1,9 +1,9 @@
 [package]
 name = "ferrix-sh1106"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 description = "Reusable SH1106 128x64 OLED controller driver (I2C) for Ferrix boards"
 
 [dependencies]
-embedded-hal-async = "1.0"
+embedded-hal-async.workspace = true
 embedded-graphics-core = "0.4"

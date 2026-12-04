@@ -1,19 +1,19 @@
 [package]
 name = "ferrix-thinknode-m1-logic"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 description = "Host-testable pure logic for the ThinkNode M1 board (UI, framebuffer, input map, backlight power, flash layout)"
 
 [dependencies]
-ferrix-core = { path = "../../../crates/ferrix-core" }
-ferrix-hal = { path = "../../../crates/ferrix-hal" }
-ferrix-runtime = { path = "../../../crates/ferrix-runtime" }
-ferrix-l76k = { path = "../../../drivers/gnss/l76k" }
-embedded-graphics = "0.8"
-embassy-time = { version = "0.4", features = ["defmt"] }
-heapless = { version = "0.8", features = ["defmt-03"] }
-defmt = "0.3"
+ferrix-core.workspace = true
+ferrix-hal.workspace = true
+ferrix-runtime.workspace = true
+ferrix-l76k.workspace = true
+embedded-graphics.workspace = true
+embassy-time = { workspace = true, features = ["defmt"] }
+heapless = { workspace = true, features = ["defmt-03"] }
+defmt.workspace = true
 
 [dev-dependencies]
-critical-section = { version = "1", features = ["std"] }
-embassy-time = { version = "0.4", features = ["mock-driver"] }
+critical-section = { workspace = true, features = ["std"] }
+embassy-time = { workspace = true, features = ["mock-driver"] }
