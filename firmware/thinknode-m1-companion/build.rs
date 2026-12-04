@@ -5,6 +5,8 @@ fn main() {
     // duplicate the flash/RAM layout.
     let manifest = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let board = format!("{manifest}/../../boards/thinknode-m1");
-    println!("cargo:rustc-link-search={board}");
-    println!("cargo:rerun-if-changed={board}/memory.x");
+    println!("cargo::rustc-link-search={board}");
+    println!("cargo::rustc-link-arg=-Tlink.x");
+    println!("cargo::rustc-link-arg=-Tdefmt.x");
+    println!("cargo::rerun-if-changed={board}/memory.x");
 }

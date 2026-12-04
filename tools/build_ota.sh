@@ -59,7 +59,7 @@ fi
 
 cargo build -p "${pkg}" "${CARGO_FLAGS[@]}"
 
-ELF="${ROOT_DIR}/target/${TARGET}/${PROFILE}/ferrix"
+ELF="${ROOT_DIR}/target/${TARGET}/${PROFILE}/${pkg}"
 HEX="${ROOT_DIR}/target/${TARGET}/${PROFILE}/ferrix-${BOARD}.hex"
 ZIP="${ROOT_DIR}/target/${TARGET}/${PROFILE}/ferrix-${BOARD}-dfu.zip"
 

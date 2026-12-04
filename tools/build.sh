@@ -99,7 +99,7 @@ if [[ "$action" == "build" ]]; then
             prev="--profile"
         fi
     done
-    elf="$script_dir/../target/$target/$profile/ferrix"
+    elf="$script_dir/../target/$target/$profile/$pkg"
     if [[ -f "$elf" ]]; then
         python3 "$script_dir/check_task_arena.py" "$elf"
     fi

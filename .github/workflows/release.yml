@@ -84,8 +84,9 @@ jobs:
 
       - name: Build ${{ matrix.firmware }} UF2 and DFU ZIP
         run: |
+          ELF="target/${{ matrix.target }}/release/${{ matrix.pkg }}"
           cargo build -p "${{ matrix.pkg }}" --target "${{ matrix.target }}" --release
-          python3 tools/check_task_arena.py "target/${{ matrix.target }}/release/ferrix"
+          python3 tools/check_task_arena.py "$ELF"
           OBJCOPY="$(find "$(rustc --print sysroot)" -name llvm-objcopy | head -n 1)"
           if [ -z "$OBJCOPY" ]; then
             echo "ERROR: llvm-objcopy not found in rust sysroot" >&2
@@ -94,14 +95,14 @@ jobs:
           mkdir -p dist
           ASSET="ferrix-${{ matrix.firmware }}-${RELEASE_TAG}"
           "$OBJCOPY" -O binary \
-            "target/${{ matrix.target }}/release/ferrix" \
+            "$ELF" \
             "dist/${ASSET}.bin"
           python3 tools/uf2conv.py \
             "dist/${ASSET}.bin" \
             -o "dist/${ASSET}.uf2" \
             -b "${{ matrix.uf2_base }}"
           "$OBJCOPY" -O ihex \
-            "target/${{ matrix.target }}/release/ferrix" \
+            "$ELF" \
             "dist/${ASSET}.hex"
           adafruit-nrfutil dfu genpkg \
             --dev-type "${{ matrix.dfu_dev_type }}" \
