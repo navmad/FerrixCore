@@ -258,8 +258,6 @@ mod tests {
         fn set_tx_slot_override(&self, _ms: u32) {}
         fn clear_radio_stats(&self) {}
         fn advert_slots(&self) -> usize { 0 }
-        fn gps_enabled(&self) -> bool { false }
-        fn set_gps_enabled(&self, _on: bool) {}
         fn reboot_to_bootloader(&self) -> ! { panic!("bootloader") }
         fn reboot_to_ota_dfu(&self) -> ! { panic!("ota") }
         fn board_line(&self) -> &'static str { "test" }

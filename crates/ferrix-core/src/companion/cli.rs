@@ -110,8 +110,6 @@ pub trait CliHost: CompanionHost {
     fn set_tx_slot_override(&self, ms: u32);
     fn clear_radio_stats(&self);
     fn advert_slots(&self) -> usize;
-    fn gps_enabled(&self) -> bool;
-    fn set_gps_enabled(&self, on: bool);
     fn reboot_to_bootloader(&self) -> !;
     fn reboot_to_ota_dfu(&self) -> !;
     /// One-line board description for the `board` command.
@@ -475,7 +473,7 @@ pub async fn handle_text_cli<W: TextSink>(
             let _ = sender.send(b"  -> OK (Config saved to flash)\r\n").await;
         }
         "help" => {
-            let _ = sender.send(b"  -> Commands:\r\n  ->   Identity: get/set name, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr/radio.rxgain/cad/int.thresh/agc.reset.interval/rxdelay/txdelay/direct.txdelay, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, gps advert, get/set time, get/set tz.offset, channels\r\n  ->   System:   save, ver, board, get/set leds, get/set sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-gps, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot\r\n").await;
+            let _ = sender.send(b"  -> Commands:\r\n  ->   Identity: get/set name, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr/radio.rxgain/cad/int.thresh/agc.reset.interval/rxdelay/txdelay/direct.txdelay, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, get/set advert.loc, get/set time, get/set tz.offset, channels\r\n  ->   System:   save, ver, board, get/set leds, get/set buzzer/sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-gps, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot\r\n").await;
         }
         _ => {
             let mut out = heapless::String::<264>::new();
@@ -812,8 +810,20 @@ fn dispatch_sync_cli(
             let on = crate::state::buzzer_enabled();
             let _ = write!(out, "> {}\r\n", if on { "on" } else { "off" });
         }
-        s if s.starts_with("set sound ") || s.starts_with("set buzzer ") => {
-            let val = s.rsplit_once(' ').map(|(_, v)| v.trim()).unwrap_or("");
+        s if s.starts_with("set buzzer ") => {
+            let val = s["set buzzer ".len()..].trim();
+            let on = matches!(val, "on" | "1" | "true");
+            let off = matches!(val, "off" | "0" | "false");
+            if on || off {
+                crate::state::set_buzzer_enabled(on);
+                host.request_save_config();
+                let _ = out.push_str("OK\r\n");
+            } else {
+                let _ = out.push_str("Error: state must be on or off\r\n");
+            }
+        }
+        s if s.starts_with("set sound ") => {
+            let val = s["set sound ".len()..].trim();
             let on = matches!(val, "on" | "1" | "true");
             let off = matches!(val, "off" | "0" | "false");
             if !on && !off {
@@ -1409,13 +1419,33 @@ fn dispatch_sync_cli(
             host.set_gps_enabled(false);
             let _ = out.push_str("  -> GPS power off\r\n");
         }
-        "gps advert" => {
+        "gps advert" | "get advert.loc" => {
             let mode = match crate::state::prefs().advert_loc_policy {
                 1 => "share",
                 2 => "prefs",
                 _ => "none",
             };
             let _ = write!(out, "  -> > {}\r\n", mode);
+        }
+        s if s.starts_with("set advert.loc ") => {
+            let arg = s["set advert.loc ".len()..].trim();
+            let policy = if arg.eq_ignore_ascii_case("none") {
+                Some(0u8)
+            } else if arg.eq_ignore_ascii_case("share") {
+                Some(1u8)
+            } else if arg.eq_ignore_ascii_case("prefs") {
+                Some(2u8)
+            } else {
+                None
+            };
+            if let Some(val) = policy {
+                node.advert_loc_policy = val;
+                crate::state::update_prefs(|p| p.advert_loc_policy = val);
+                host.request_save_config();
+                let _ = out.push_str("OK\r\n");
+            } else {
+                let _ = out.push_str("Error: must be none, share, or prefs\r\n");
+            }
         }
         s if s.starts_with("gps advert ") => {
             let arg = s["gps advert ".len()..].trim();
@@ -1915,8 +1945,6 @@ mod tests {
         fn set_tx_slot_override(&self, _ms: u32) {}
         fn clear_radio_stats(&self) {}
         fn advert_slots(&self) -> usize { 0 }
-        fn gps_enabled(&self) -> bool { false }
-        fn set_gps_enabled(&self, _on: bool) {}
         fn reboot_to_bootloader(&self) -> ! { panic!("bootloader") }
         fn reboot_to_ota_dfu(&self) -> ! { panic!("ota") }
         fn board_line(&self) -> &'static str { "test" }
@@ -2320,5 +2348,32 @@ mod tests {
         assert_eq!(got, "XX|> 0.30");
 
         RADIO_SETTINGS.lock(|r| *r.borrow_mut() = saved_radio);
+    }
+
+    #[test]
+    fn buzzer_and_advert_loc_cli_commands() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_buzzer = crate::state::buzzer_enabled();
+        let host = MaxHost { vectors: false };
+
+        let (_, got) = stats_reply("set buzzer off", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(!crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer on", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer maybe", &host);
+        assert_eq!(got, "XX|Error: state must be on or off");
+
+        let (_, got) = stats_reply("set advert.loc share", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get advert.loc", &host);
+        assert_eq!(got, "XX|> share");
+        let (_, got) = stats_reply("set advert.loc none", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get advert.loc", &host);
+        assert_eq!(got, "XX|> none");
+
+        crate::state::set_buzzer_enabled(saved_buzzer);
     }
 }

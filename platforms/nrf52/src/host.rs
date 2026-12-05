@@ -180,14 +180,6 @@ impl CliHost for NrfCompanionHost {
         ferrix_core::storage::adverts::slots()
     }
 
-    fn gps_enabled(&self) -> bool {
-        crate::gnss::gps_enabled()
-    }
-
-    fn set_gps_enabled(&self, on: bool) {
-        crate::gnss::set_gps_enabled(on);
-    }
-
     fn reboot_to_bootloader(&self) -> ! {
         crate::reset::reboot_to_bootloader(softdevice_active())
     }

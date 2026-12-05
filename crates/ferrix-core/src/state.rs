@@ -226,8 +226,10 @@ pub fn set_device_time(epoch: u32) {
 pub static BLE_STATUS: AtomicU32 = AtomicU32::new(0);
 /// True while a companion app is connected over BLE (for the dashboard).
 pub static BLE_CONNECTED: AtomicBool = AtomicBool::new(false);
+/// Default BLE pairing PIN used when unset or reset with `0`.
+pub const DEFAULT_BLE_PIN: u32 = 123_456;
 /// Pairing PIN reported to the app and used by the security handler.
-pub static BLE_PIN: AtomicU32 = AtomicU32::new(123456);
+pub static BLE_PIN: AtomicU32 = AtomicU32::new(DEFAULT_BLE_PIN);
 
 /// External QSPI flash status (0 = not initialized, 1 = ready, 2 = ID
 /// mismatch, 3 = I/O error).
