@@ -301,6 +301,12 @@ where
                     IrqState::HeaderValid => Ok(RxIrqEvent::HeaderValid),
                     IrqState::RxError => Ok(RxIrqEvent::RxError),
                     IrqState::Done => {
+                        if packet_params.crc_on
+                            && !packet_params.implicit_header
+                            && !self.radio_kind.rx_header_has_crc().await?
+                        {
+                            return Ok(RxIrqEvent::RxError);
+                        }
                         let received_len = self.radio_kind.get_rx_payload(packet_params, receiving_buffer).await?;
                         let rx_pkt_status = self.radio_kind.get_rx_packet_status().await?;
                         Ok(RxIrqEvent::Packet(received_len, rx_pkt_status))
@@ -487,6 +493,11 @@ where
         self.radio_mode = RadioMode::Standby;
         self.calibrate_image = false;
         Ok(())
+    }
+
+    /// Update receiver boosted gain mode for subsequent RX/CAD/AGC-reset operations.
+    pub fn set_rx_boost(&mut self, enabled: bool) {
+        self.radio_kind.set_rx_boost(enabled);
     }
 
     /// Place radio in continuous wave mode, generally for regulatory testing

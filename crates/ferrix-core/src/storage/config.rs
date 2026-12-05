@@ -28,7 +28,12 @@ pub const CONFIG_VERSION: u16 = 1;
 const DEFAULT_BLE_PIN: u32 = 123_456;
 const SETTINGS_KEY: u16 = 0x0001;
 const CHANNEL_KEY_BASE: u16 = 0x0100;
-const SCRATCH_SIZE: usize = 256;
+const SCRATCH_SIZE: usize = 512;
+
+use crate::state::{
+    DEFAULT_DIRECT_TX_DELAY_FACTOR, DEFAULT_TX_DELAY_FACTOR, RX_DELAY_BASE_MAX,
+    TX_DELAY_FACTOR_MAX,
+};
 
 /// Completed config writes and page erases since boot.
 pub static CONFIG_SAVES: core::sync::atomic::AtomicU32 =
@@ -36,12 +41,21 @@ pub static CONFIG_SAVES: core::sync::atomic::AtomicU32 =
 pub static CONFIG_ERASES: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
-const SETTINGS_RECORD_SIZE: usize = 196;
+const SETTINGS_RECORD_SIZE: usize = 212;
 const LEGACY_SETTINGS_V1_SIZE: usize = 188;
 const CHANNEL_RECORD_SIZE: usize = 52;
 
-const _: () = assert!(SETTINGS_RECORD_SIZE <= SCRATCH_SIZE);
-const _: () = assert!(CHANNEL_RECORD_SIZE <= SCRATCH_SIZE);
+// Reserve 8 bytes for the sequential-storage u16 key and flash-word alignment.
+const _: () = assert!(SETTINGS_RECORD_SIZE + 8 <= SCRATCH_SIZE);
+const _: () = assert!(CHANNEL_RECORD_SIZE + 8 <= SCRATCH_SIZE);
+
+/// Bit 0: RX boosted gain disabled (0 = enabled [default]).
+const RADIO_FLAG_RX_BOOST_DISABLED: u8 = 1 << 0;
+/// Bit 1: hardware CAD disabled (0 = enabled [default]).
+const RADIO_FLAG_CAD_DISABLED: u8 = 1 << 1;
+/// Bit 2: `tx_delay_factor` and `direct_tx_delay_factor` fields are populated
+/// (0 on legacy records = use defaults `0.5` and `0.2`).
+const RADIO_FLAG_TX_DELAYS_SET: u8 = 1 << 2;
 
 #[derive(Clone, Copy)]
 struct SettingsRecord {
@@ -78,6 +92,13 @@ struct SettingsRecord {
     persist_messages: u8,
     /// Display timezone offset in decimal hours from UTC (`-12.0..=14.0`).
     tz_offset_hours: f32,
+    /// Inverted/extended radio flags (`RADIO_FLAG_*`).
+    radio_flags: u8,
+    interference_threshold: u8,
+    agc_reset_interval_4s: u8,
+    rx_delay_base: f32,
+    tx_delay_factor: f32,
+    direct_tx_delay_factor: f32,
 }
 
 impl SettingsRecord {
@@ -118,6 +139,13 @@ impl SettingsRecord {
         buf[190] = self.persist_messages;
         // 191: _pad = 0
         buf[192..196].copy_from_slice(&self.tz_offset_hours.to_le_bytes());
+        buf[196] = self.radio_flags;
+        buf[197] = self.interference_threshold;
+        buf[198] = self.agc_reset_interval_4s;
+        // 199: _pad = 0
+        buf[200..204].copy_from_slice(&self.rx_delay_base.to_le_bytes());
+        buf[204..208].copy_from_slice(&self.tx_delay_factor.to_le_bytes());
+        buf[208..212].copy_from_slice(&self.direct_tx_delay_factor.to_le_bytes());
         buf
     }
 
@@ -166,6 +194,12 @@ impl SettingsRecord {
             display_refresh_interval_secs: u16::from_le_bytes(raw[188..190].try_into().ok()?),
             persist_messages: raw[190],
             tz_offset_hours: f32::from_le_bytes(raw[192..196].try_into().ok()?),
+            radio_flags: raw[196],
+            interference_threshold: raw[197],
+            agc_reset_interval_4s: raw[198],
+            rx_delay_base: f32::from_le_bytes(raw[200..204].try_into().ok()?),
+            tx_delay_factor: f32::from_le_bytes(raw[204..208].try_into().ok()?),
+            direct_tx_delay_factor: f32::from_le_bytes(raw[208..212].try_into().ok()?),
         })
     }
 }
@@ -366,12 +400,11 @@ pub fn init_config(
     default_name: &str,
 ) -> (String<32>, Option<[u8; 64]>) {
     let mut flash = MappedAsyncFlash::new(reader, region.clone());
-    let mut sbuf = AlignedBuf::<SCRATCH_SIZE>::new();
-    let mut cbuf = AlignedBuf::<SCRATCH_SIZE>::new();
+    let mut buf = AlignedBuf::<SCRATCH_SIZE>::new();
 
     let (settings, channels, found) = util::block_on(async {
         let mut map = open(&mut flash, &region);
-        let settings = match map.fetch_item::<&[u8]>(&mut sbuf.0, &SETTINGS_KEY).await {
+        let settings = match map.fetch_item::<&[u8]>(&mut buf.0, &SETTINGS_KEY).await {
             Ok(Some(value)) => SettingsRecord::decode(value),
             _ => None,
         };
@@ -383,7 +416,7 @@ pub fn init_config(
         let mut found = [false; MAX_CHANNELS];
         for i in 0..MAX_CHANNELS {
             let key = CHANNEL_KEY_BASE + i as u16;
-            if let Ok(Some(value)) = map.fetch_item::<&[u8]>(&mut cbuf.0, &key).await {
+            if let Ok(Some(value)) = map.fetch_item::<&[u8]>(&mut buf.0, &key).await {
                 if let Some((present, ch)) = decode_channel_record(value) {
                     channels[i] = ch;
                     found[i] = present;
@@ -434,6 +467,36 @@ pub fn init_config(
             };
             s.rx_duty_cycle = cfg.rx_duty_cycle != 0;
             s.airtime_factor_tenths = cfg.airtime_factor_tenths.min(90);
+            s.rx_boosted_gain = cfg.radio_flags & RADIO_FLAG_RX_BOOST_DISABLED == 0;
+            s.cad_enabled = cfg.radio_flags & RADIO_FLAG_CAD_DISABLED == 0;
+            s.interference_threshold = cfg.interference_threshold;
+            s.agc_reset_interval_4s = cfg.agc_reset_interval_4s;
+            s.rx_delay_base = if cfg.rx_delay_base.is_finite()
+                && (0.0..=RX_DELAY_BASE_MAX).contains(&cfg.rx_delay_base)
+            {
+                cfg.rx_delay_base
+            } else {
+                0.0
+            };
+            if cfg.radio_flags & RADIO_FLAG_TX_DELAYS_SET != 0 {
+                s.tx_delay_factor = if cfg.tx_delay_factor.is_finite()
+                    && (0.0..=TX_DELAY_FACTOR_MAX).contains(&cfg.tx_delay_factor)
+                {
+                    cfg.tx_delay_factor
+                } else {
+                    DEFAULT_TX_DELAY_FACTOR
+                };
+                s.direct_tx_delay_factor = if cfg.direct_tx_delay_factor.is_finite()
+                    && (0.0..=TX_DELAY_FACTOR_MAX).contains(&cfg.direct_tx_delay_factor)
+                {
+                    cfg.direct_tx_delay_factor
+                } else {
+                    DEFAULT_DIRECT_TX_DELAY_FACTOR
+                };
+            } else {
+                s.tx_delay_factor = DEFAULT_TX_DELAY_FACTOR;
+                s.direct_tx_delay_factor = DEFAULT_DIRECT_TX_DELAY_FACTOR;
+            }
         });
 
         crate::state::AUTOADD_SETTINGS.lock(|a| {
@@ -501,23 +564,14 @@ pub fn init_config(
 fn assemble_settings() -> SettingsRecord {
     let callsign = NODE_CALLSIGN.lock(|c| fixed_str::<32>(c.borrow().as_str()));
 
-    let (freq, tx, sf, bw, cr, is_rep, client_repeat, offgrid_home_freq, path_mode, rx_duty, af) =
-        crate::state::RADIO_SETTINGS.lock(|r| {
-            let s = r.borrow();
-            (
-                s.frequency_hz,
-                s.tx_power_dbm,
-                s.sf,
-                s.bw_khz,
-                s.cr,
-                s.is_repeater,
-                s.client_repeat,
-                s.offgrid_home_freq,
-                s.path_hash_mode,
-                s.rx_duty_cycle,
-                s.airtime_factor_tenths,
-            )
-        });
+    let radio = crate::state::RADIO_SETTINGS.lock(|r| *r.borrow());
+    let mut radio_flags = RADIO_FLAG_TX_DELAYS_SET;
+    if !radio.rx_boosted_gain {
+        radio_flags |= RADIO_FLAG_RX_BOOST_DISABLED;
+    }
+    if !radio.cad_enabled {
+        radio_flags |= RADIO_FLAG_CAD_DISABLED;
+    }
 
     let (has_custom_key, custom_priv_key) = CUSTOM_PRIV_KEY.lock(|k| {
         if let Some(key) = *k.borrow() {
@@ -536,20 +590,20 @@ fn assemble_settings() -> SettingsRecord {
         callsign,
         custom_priv_key,
         has_custom_key,
-        is_repeater: if is_rep { 1 } else { 0 },
-        client_repeat: if client_repeat { 1 } else { 0 },
-        offgrid_home_freq,
-        radio_tx_power: tx,
-        radio_sf: sf,
-        radio_cr: cr,
-        path_hash_mode: path_mode,
+        is_repeater: if radio.is_repeater { 1 } else { 0 },
+        client_repeat: if radio.client_repeat { 1 } else { 0 },
+        offgrid_home_freq: radio.offgrid_home_freq,
+        radio_tx_power: radio.tx_power_dbm,
+        radio_sf: radio.sf,
+        radio_cr: radio.cr,
+        path_hash_mode: radio.path_hash_mode,
         autoadd_config: auto.config,
         autoadd_max_hops: auto.max_hops,
         manual_add_contacts: auto.manual_add_contacts,
         ui_disabled_flags: (if crate::state::leds_disabled() { 1 } else { 0 })
             | (if crate::state::buzzer_enabled() { 0 } else { 2 }),
-        rx_duty_cycle: if rx_duty { 1 } else { 0 },
-        airtime_factor_tenths: af,
+        rx_duty_cycle: if radio.rx_duty_cycle { 1 } else { 0 },
+        airtime_factor_tenths: radio.airtime_factor_tenths,
         flood_scope_name: prefs.scope_name,
         flood_scope_key: prefs.scope_key,
         advert_loc_policy: prefs.advert_loc_policy,
@@ -558,11 +612,17 @@ fn assemble_settings() -> SettingsRecord {
         telemetry_mode_env: prefs.telemetry_mode_env,
         multi_acks: prefs.multi_acks,
         ble_pin: BLE_PIN.load(core::sync::atomic::Ordering::Relaxed),
-        radio_freq_hz: freq,
-        radio_bw_khz: bw,
+        radio_freq_hz: radio.frequency_hz,
+        radio_bw_khz: radio.bw_khz,
         display_refresh_interval_secs: crate::state::display_refresh_interval_secs(),
         persist_messages: if crate::state::persist_messages() { 1 } else { 0 },
         tz_offset_hours: crate::state::tz_offset_hours(),
+        radio_flags,
+        interference_threshold: radio.interference_threshold,
+        agc_reset_interval_4s: radio.agc_reset_interval_4s,
+        rx_delay_base: radio.rx_delay_base,
+        tx_delay_factor: radio.tx_delay_factor,
+        direct_tx_delay_factor: radio.direct_tx_delay_factor,
     }
 }
 
@@ -623,10 +683,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn records_fit_the_scratch_buffer() {
-        assert!(SETTINGS_RECORD_SIZE <= SCRATCH_SIZE);
-        assert!(CHANNEL_RECORD_SIZE <= SCRATCH_SIZE);
-        assert_eq!(SETTINGS_RECORD_SIZE, 196);
+    fn record_sizes_match_layout() {
+        assert_eq!(SETTINGS_RECORD_SIZE, 212);
         assert_eq!(CHANNEL_RECORD_SIZE, 52);
     }
 
@@ -664,6 +722,12 @@ mod tests {
             display_refresh_interval_secs: 300,
             persist_messages: 1,
             tz_offset_hours: -3.5, // UTC-3:30
+            radio_flags: RADIO_FLAG_RX_BOOST_DISABLED | RADIO_FLAG_TX_DELAYS_SET,
+            interference_threshold: 14,
+            agc_reset_interval_4s: 15,
+            rx_delay_base: 1.5,
+            tx_delay_factor: 0.75,
+            direct_tx_delay_factor: 0.25,
         };
         let bytes = rec.encode();
         assert_eq!(&bytes[0..4], &CONFIG_MAGIC.to_le_bytes());
@@ -682,6 +746,19 @@ mod tests {
         assert_eq!(decoded.display_refresh_interval_secs, 300);
         assert_eq!(decoded.persist_messages, 1);
         assert_eq!(decoded.tz_offset_hours, -3.5);
+        assert_eq!(
+            decoded.radio_flags,
+            RADIO_FLAG_RX_BOOST_DISABLED | RADIO_FLAG_TX_DELAYS_SET
+        );
+        assert_eq!(decoded.interference_threshold, 14);
+        assert_eq!(decoded.agc_reset_interval_4s, 15);
+        assert_eq!(decoded.rx_delay_base, 1.5);
+        assert_eq!(decoded.tx_delay_factor, 0.75);
+        assert_eq!(decoded.direct_tx_delay_factor, 0.25);
+        // Legacy 196-byte records keep tz_offset_hours and zero-default radio fields.
+        let legacy_196 = SettingsRecord::decode(&bytes[..196]).expect("decode 196B");
+        assert_eq!(legacy_196.tz_offset_hours, -3.5);
+        assert_eq!(legacy_196.radio_flags, 0);
 
         // Legacy 192-byte v1 records keep persist_messages and default tz_offset_hours to 0.0.
         let legacy_192 = SettingsRecord::decode(&bytes[..192]).expect("decode 192B v1");
@@ -696,6 +773,7 @@ mod tests {
         assert_eq!(legacy.display_refresh_interval_secs, 0);
         assert_eq!(legacy.persist_messages, 0);
         assert_eq!(legacy.tz_offset_hours, 0.0);
+        assert_eq!(legacy.radio_flags, 0);
 
         let ch = ChannelData {
             name: fixed_str::<32>("#mesh"),

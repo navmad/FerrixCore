@@ -58,6 +58,12 @@ did not interoperate with MeshCore nodes.
     `Calibrate(0x7F)` -> `CalibrateImage(freq)` -> retention list, DC-DC, DIO2
     RF switch, fallback mode, and `Register::RxGain` restore) for SX126x
     stuck-AGC recovery.
+  - Verify SX126x explicit LoRa RX header CRC enable bit (`Register::LoRaHeaderCrc`
+    `0x076B` bit 4) on `IrqState::Done` when `packet_params.crc_on &&
+    !packet_params.implicit_header`, rejecting CRC-less packets as
+    `RxIrqEvent::RxError`.
+  - Add `set_rx_boost(enabled)` to toggle `Register::RxGain` (`0x96`/`0x94`) at
+    runtime without re-instantiating the driver.
 
 ## Upstreaming
 

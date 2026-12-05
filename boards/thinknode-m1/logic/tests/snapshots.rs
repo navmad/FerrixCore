@@ -92,6 +92,13 @@ const DEFAULT_RADIO: RadioSettings = RadioSettings {
     path_hash_mode: 0,
     rx_duty_cycle: false,
     airtime_factor_tenths: 90,
+    rx_boosted_gain: true,
+    cad_enabled: true,
+    interference_threshold: 0,
+    agc_reset_interval_4s: 0,
+    rx_delay_base: 0.0,
+    tx_delay_factor: 0.5,
+    direct_tx_delay_factor: 0.2,
 };
 
 /// Back to a known power-on state: default radio, no messages or contacts,

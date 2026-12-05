@@ -13,6 +13,8 @@ pub fn lora_config_from_settings(s: &RadioSettings) -> LoraConfig {
         coding_rate: s.cr,
         preamble_length: preamble_for(s.sf),
         rx_duty_cycle: s.rx_duty_cycle,
+        rx_boost: s.rx_boosted_gain,
+        cad_enabled: s.cad_enabled,
     }
 }
 
@@ -33,6 +35,13 @@ mod tests {
             path_hash_mode: 0,
             rx_duty_cycle: true,
             airtime_factor_tenths: 90,
+            rx_boosted_gain: false,
+            cad_enabled: false,
+            interference_threshold: 0,
+            agc_reset_interval_4s: 0,
+            rx_delay_base: 0.0,
+            tx_delay_factor: 0.5,
+            direct_tx_delay_factor: 0.2,
         }
     }
 
@@ -45,6 +54,8 @@ mod tests {
         assert_eq!(c.bandwidth_khz, 125);
         assert_eq!(c.coding_rate, 6);
         assert!(c.rx_duty_cycle);
+        assert!(!c.rx_boost);
+        assert!(!c.cad_enabled);
     }
 
     #[test]

@@ -10,10 +10,12 @@ use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, Timer};
 use ferrix_core::noise_floor::{AgcWatchdog, NoiseFloorEstimator, NOISE_SAMPLE_INTERVAL_MS};
 use ferrix_core::scheduler::{
-    assign_flood, cancel_slot, charge_control, control_can_send, due_control, due_flood,
-    next_flood_due, packet_wait_ms, preamble_for, preamble_wait_ms, rebase_floods, refill_budgets,
-    remember_cancel, slot_width_ms, take_cancelled, FloodSlot, TxPacket, CONTROL_QUEUE,
-    FLOOD_MAX_AGE_SLOTS, FLOOD_SLOTS, SLOT_MIN_MS, TX_GAP_MS, TX_MAX_ATTEMPTS,
+    assign_flood, cancel_delayed_flood, cancel_slot, charge_control, control_can_send,
+    due_control, due_flood, enqueue_flood, next_delayed_flood_due, next_flood_due, packet_wait_ms,
+    preamble_for, preamble_wait_ms, promote_delayed_floods, rebase_floods, refill_budgets,
+    remember_cancel, scaled_slot_width_ms, should_defer_rssi_busy, slot_width_ms, take_cancelled,
+    FloodSlot, TxPacket, CONTROL_QUEUE, DELAYED_FLOODS, FLOOD_MAX_AGE_SLOTS, FLOOD_SLOTS,
+    SLOT_MIN_MS, TX_GAP_MS, TX_MAX_ATTEMPTS,
 };
 use ferrix_core::state::{
     current_public_key, note_core_err, set_tx_queue_len, take_agc_reset_request,
@@ -48,6 +50,8 @@ pub fn request_radio_config() -> bool {
             coding_rate: s.cr,
             preamble_length: preamble_for(s.sf),
             rx_duty_cycle: s.rx_duty_cycle,
+            rx_boost: s.rx_boosted_gain,
+            cad_enabled: s.cad_enabled,
         }
     });
     LORA_CFG_CHANNEL.try_send(cfg).is_ok()
@@ -168,6 +172,7 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
     let mut control: Vec<TxPacket, CONTROL_QUEUE> = Vec::new();
     let mut background: Deque<TxPacket, 2> = Deque::new();
     let mut floods: [Option<FloodSlot>; FLOOD_SLOTS] = [None; FLOOD_SLOTS];
+    let mut delayed_floods: Vec<TxPacket, DELAYED_FLOODS> = Vec::new();
     let mut cancelled: Vec<([u8; 8], u64), 16> = Vec::new();
     let af0 = airtime_factor();
     let total0 = ferrix_core::scheduler::tx_budget_max(af0);
@@ -182,6 +187,7 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
     let mut last_rx_activity_ms = start_ms;
     let mut rx_active_since: Option<(RxState, u64)> = None;
     let mut channel_busy_since: Option<u64> = None;
+    let mut rssi_busy_since: Option<u64> = None;
 
     let mut current_cfg = (
         initial.frequency_hz,
@@ -190,20 +196,28 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
         initial.bandwidth_khz,
         initial.coding_rate,
         initial.rx_duty_cycle,
+        initial.rx_boost,
+        initial.cad_enabled,
     );
     let preamble = preamble_for(initial.spreading_factor);
-    let mut auto_slot_ms = slot_width_ms(
+    let mut base_auto_slot_ms = slot_width_ms(
         initial.spreading_factor,
         initial.bandwidth_khz,
         initial.coding_rate,
         preamble,
     );
+    let mut last_tx_delay = RADIO_SETTINGS.lock(|r| r.borrow().tx_delay_factor);
+    let mut auto_slot_ms = scaled_slot_width_ms(base_auto_slot_ms, last_tx_delay);
     let mut slot_ms = auto_slot_ms;
     let mut slot_override_active = false;
     let mut last_adapt_ms = start_ms;
     let mut last_adapt_events = 0u32;
     let mut noise_floor = NoiseFloorEstimator::new();
     let mut agc_watchdog = AgcWatchdog::new(start_ms);
+    let mut last_agc_reset_ms = start_ms;
+    let mut last_periodic_agc_ms = RADIO_SETTINGS.lock(|r| {
+        (r.borrow().agc_reset_interval_4s as u64).saturating_mul(4_000)
+    });
     let mut next_noise_sample_ms = start_ms.saturating_add(1_000);
 
     loop {
@@ -226,12 +240,30 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
         // packet is still in the channel, remember its hash and drop it on
         // arrival.
         while let Ok(hash) = LORA_CANCEL_CHANNEL.try_receive() {
-            if cancel_slot(&mut floods, hash) {
+            if cancel_slot(&mut floods, hash) || cancel_delayed_flood(&mut delayed_floods, hash) {
                 add_telemetry(|tel| {
                     tel.tx_cancelled = tel.tx_cancelled.saturating_add(1);
                 });
             } else {
                 remember_cancel(&mut cancelled, hash, now);
+            }
+        }
+
+        // Runtime `txdelay` scaling of the flood calendar base slot width.
+        let tx_delay = RADIO_SETTINGS.lock(|r| r.borrow().tx_delay_factor);
+        if tx_delay.to_bits() != last_tx_delay.to_bits() {
+            last_tx_delay = tx_delay;
+            auto_slot_ms = scaled_slot_width_ms(base_auto_slot_ms, tx_delay);
+            if !slot_override_active && TX_SLOT_MS_OVERRIDE.load(Ordering::Relaxed) == 0 {
+                let stale = rebase_floods(&mut floods, now, base_ms, slot_ms, auto_slot_ms);
+                if stale > 0 {
+                    add_telemetry(|tel| {
+                        tel.tx_stale = tel.tx_stale.saturating_add(stale);
+                    });
+                }
+                slot_ms = auto_slot_ms;
+                base_ms = now;
+                last_adapt_ms = now;
             }
         }
 
@@ -285,10 +317,30 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
                 last_adapt_ms = now;
             }
         }
+
+        // Move any rxdelay-held floods whose due time has arrived into the calendar.
+        let delayed_stale = promote_delayed_floods(
+            &mut delayed_floods,
+            &mut floods,
+            now,
+            base_ms,
+            slot_ms,
+            &node_key,
+        );
+        if delayed_stale > 0 {
+            add_telemetry(|tel| {
+                tel.tx_stale = tel.tx_stale.saturating_add(delayed_stale);
+            });
+        }
+
         let flood_used = floods.iter().filter(|slot| slot.is_some()).count();
+        if control.is_empty() && flood_used == 0 && background.is_empty() {
+            rssi_busy_since = None;
+        }
         TX_SLOT_MS_LAST.store(slot_ms as u32, Ordering::Relaxed);
         TX_SLOT_USED.store(flood_used as u32, Ordering::Relaxed);
-        let pending_tx = control.len() + flood_used + background.len() + LORA_TX_CHANNEL.len();
+        let pending_tx =
+            control.len() + flood_used + delayed_floods.len() + background.len() + LORA_TX_CHANNEL.len();
         set_tx_queue_len(pending_tx.min(u8::MAX as usize) as u8);
 
         // Refill the duty-cycle budget.
@@ -356,11 +408,30 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
             }
         };
 
+        let periodic_agc_ms = RADIO_SETTINGS.lock(|r| {
+            (r.borrow().agc_reset_interval_4s as u64).saturating_mul(4_000)
+        });
+        if periodic_agc_ms != last_periodic_agc_ms {
+            last_periodic_agc_ms = periodic_agc_ms;
+            last_agc_reset_ms = now;
+            agc_watchdog.on_agc_reset(now);
+            add_telemetry(|tel| {
+                tel.agc_frozen_streak = 0;
+            });
+        }
+        let periodic_agc_reset = periodic_agc_ms > 0
+            && !rx_busy
+            && now.saturating_sub(last_agc_reset_ms) >= periodic_agc_ms;
         let manual_agc_reset = !rx_busy && take_agc_reset_request();
-        let auto_agc_reset = !current_cfg.5 && !rx_busy && agc_watchdog.should_reset(now);
-        if manual_agc_reset || auto_agc_reset {
+        let auto_agc_reset = periodic_agc_ms == 0
+            && !current_cfg.5
+            && !rx_busy
+            && agc_watchdog.should_reset(now);
+        if manual_agc_reset || auto_agc_reset || periodic_agc_reset {
             if manual_agc_reset {
                 info!("radio: manual SX1262 AGC reset");
+            } else if periodic_agc_reset {
+                info!("radio: periodic SX1262 AGC reset");
             } else {
                 info!("radio: deaf-receiver watchdog resetting SX1262 AGC");
                 note_core_err(CORE_ERR_AGC_RECOVERY);
@@ -369,6 +440,7 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
             now = Instant::now().as_millis() as u64;
             rx_active_since = None;
             last_rx_activity_ms = now;
+            last_agc_reset_ms = now;
             agc_watchdog.on_agc_reset(now);
             next_noise_sample_ms = now.saturating_add(1_000);
             add_telemetry(|tel| {
@@ -458,12 +530,29 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
                 },
                 now.saturating_sub(req.queued_at_ms)
             );
-            let outcome = device.transmit(&req.data[..req.len]).await;
+            let int_thresh = RADIO_SETTINGS.lock(|r| r.borrow().interference_threshold);
+            let rssi_above = if int_thresh > 0 && noise_floor.is_seeded() {
+                device.read_rssi_inst_dbm().await.is_some_and(|rssi| {
+                    rssi > noise_floor
+                        .noise_floor_dbm()
+                        .saturating_add(int_thresh as i16)
+                })
+            } else {
+                false
+            };
+            let rssi_deferred = should_defer_rssi_busy(&mut rssi_busy_since, now, rssi_above);
+            let outcome = if rssi_deferred {
+                debug!("radio: RSSI above int.thresh; deferring TX");
+                TxOutcome::ChannelBusy
+            } else {
+                device.transmit(&req.data[..req.len]).await
+            };
             let after_tx = Instant::now().as_millis() as u64;
             match outcome {
                 TxOutcome::Sent => {
                     rx_active_since = None;
                     channel_busy_since = None;
+                    rssi_busy_since = None;
                     last_rx_activity_ms = after_tx;
                     next_tx_allowed_ms = after_tx + TX_GAP_MS;
                     next_noise_sample_ms =
@@ -500,10 +589,16 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
                     });
                 }
                 TxOutcome::ChannelBusy => {
-                    let busy_since = *channel_busy_since.get_or_insert(after_tx);
-                    if after_tx.saturating_sub(busy_since) >= 4_000 {
-                        // After 4 s of consecutive busy checks, recover RX to clear any stuck
-                        // modem latch before retrying transmit.
+                    let hw_stuck = if rssi_deferred {
+                        channel_busy_since = None;
+                        false
+                    } else {
+                        let busy_since = *channel_busy_since.get_or_insert(after_tx);
+                        after_tx.saturating_sub(busy_since) >= 4_000
+                    };
+                    if hw_stuck {
+                        // After 4 s of consecutive hardware busy checks, recover RX to clear any
+                        // stuck modem latch before retrying transmit.
                         device.recover_receive().await;
                         let recovered_at = Instant::now().as_millis() as u64;
                         rx_active_since = None;
@@ -511,12 +606,14 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
                         last_rx_activity_ms = recovered_at;
                         next_tx_allowed_ms = recovered_at;
                     } else {
-                        // Preserve active Header tracking if live IRQ poll detected one.
-                        match device.rx_state() {
-                            RxState::Idle => rx_active_since = None,
-                            st => {
-                                if !matches!(rx_active_since, Some((prev, _)) if prev == st) {
-                                    rx_active_since = Some((st, after_tx));
+                        if !rssi_deferred {
+                            // Preserve active Header tracking if live IRQ poll detected one.
+                            match device.rx_state() {
+                                RxState::Idle => rx_active_since = None,
+                                st => {
+                                    if !matches!(rx_active_since, Some((prev, _)) if prev == st) {
+                                        rx_active_since = Some((st, after_tx));
+                                    }
                                 }
                             }
                         }
@@ -536,7 +633,7 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
                     let keep = match lane {
                         TxLane::Control => {
                             retry.due_at_ms = next_tx_allowed_ms;
-                            if age_ms >= 8_000 {
+                            if !rssi_deferred && age_ms >= 8_000 {
                                 retry.attempts = retry.attempts.saturating_add(1);
                             }
                             retry.attempts < TX_MAX_ATTEMPTS
@@ -570,6 +667,7 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
                 TxOutcome::Failed => {
                     rx_active_since = None;
                     channel_busy_since = None;
+                    rssi_busy_since = None;
                     last_rx_activity_ms = after_tx;
                     note_core_err(CORE_ERR_TX_FAILED);
                     add_telemetry(|tel| {
@@ -609,8 +707,12 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
             device.arm_receive().await;
             if let Some(burst_min_half_db) = await_noinline!(device.sample_rssi_half_db()) {
                 if let Some(floor_dbm) = noise_floor.update(burst_min_half_db) {
-                    agc_watchdog.on_rssi_sample(burst_min_half_db);
-                    let frozen = agc_watchdog.frozen_streak();
+                    let frozen = if periodic_agc_ms == 0 {
+                        agc_watchdog.on_rssi_sample(burst_min_half_db);
+                        agc_watchdog.frozen_streak()
+                    } else {
+                        0
+                    };
                     add_telemetry(|tel| {
                         tel.noise_floor_dbm = floor_dbm;
                         tel.agc_frozen_streak = frozen;
@@ -621,8 +723,11 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
             next_noise_sample_ms = now.saturating_add(NOISE_SAMPLE_INTERVAL_MS);
         }
 
-        if !current_cfg.5 {
+        if !current_cfg.5 && !rx_busy {
             wake_at = wake_at.min(next_noise_sample_ms);
+        }
+        if periodic_agc_ms > 0 && !rx_busy {
+            wake_at = wake_at.min(last_agc_reset_ms.saturating_add(periodic_agc_ms));
         }
         if now < next_tx_allowed_ms {
             wake_at = wake_at.min(next_tx_allowed_ms);
@@ -639,6 +744,9 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
             if due > now {
                 wake_at = wake_at.min(due);
             }
+        }
+        if let Some(due) = next_delayed_flood_due(&delayed_floods, now) {
+            wake_at = wake_at.min(due);
         }
         if budget_wait_ms > 0 {
             wake_at = wake_at.min(now.saturating_add(budget_wait_ms));
@@ -669,7 +777,8 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
         .await
         {
             Either::Second(hash) => {
-                if cancel_slot(&mut floods, hash) {
+                if cancel_slot(&mut floods, hash) || cancel_delayed_flood(&mut delayed_floods, hash)
+                {
                     add_telemetry(|tel| {
                         tel.tx_cancelled = tel.tx_cancelled.saturating_add(1);
                     });
@@ -774,8 +883,9 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
                     });
                 } else {
                     let queued = match req.lane {
-                        TxLane::Flood => assign_flood(
+                        TxLane::Flood => enqueue_flood(
                             &mut floods,
+                            &mut delayed_floods,
                             req,
                             received_at,
                             base_ms,
@@ -801,18 +911,21 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
                     cfg.bandwidth_khz,
                     cfg.coding_rate,
                     cfg.rx_duty_cycle,
+                    cfg.rx_boost,
+                    cfg.cad_enabled,
                 );
                 if requested == current_cfg {
                     continue;
                 }
                 if device.configure(&cfg).await {
                     let now_cfg = Instant::now().as_millis() as u64;
-                    let new_auto = slot_width_ms(
+                    let new_base = slot_width_ms(
                         requested.2,
                         requested.3,
                         requested.4,
                         preamble_for(requested.2),
                     );
+                    let new_auto = scaled_slot_width_ms(new_base, last_tx_delay);
                     let stale = rebase_floods(&mut floods, now_cfg, base_ms, slot_ms, new_auto);
                     if stale > 0 {
                         add_telemetry(|tel| {
@@ -820,6 +933,7 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
                         });
                     }
                     current_cfg = requested;
+                    base_auto_slot_ms = new_base;
                     auto_slot_ms = new_auto;
                     slot_ms = auto_slot_ms;
                     // Let the top-of-loop override check re-apply a manual
@@ -830,7 +944,9 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
                     rx_backoff_ms = 0;
                     rx_active_since = None;
                     channel_busy_since = None;
+                    rssi_busy_since = None;
                     last_rx_activity_ms = now_cfg;
+                    last_agc_reset_ms = now_cfg;
                     noise_floor.reset();
                     agc_watchdog.on_reconfigure(now_cfg);
                     next_noise_sample_ms = now_cfg.saturating_add(1_000);
@@ -849,6 +965,7 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
                 } else {
                     rx_active_since = None;
                     channel_busy_since = None;
+                    rssi_busy_since = None;
                     last_rx_activity_ms = Instant::now().as_millis() as u64;
                     error!("radio: reconfigure failed; keeping previous settings");
                 }

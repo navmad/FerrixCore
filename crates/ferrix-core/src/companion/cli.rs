@@ -475,7 +475,7 @@ pub async fn handle_text_cli<W: TextSink>(
             let _ = sender.send(b"  -> OK (Config saved to flash)\r\n").await;
         }
         "help" => {
-            let _ = sender.send(b"  -> Commands:\r\n  ->   Identity: get/set name, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, gps advert, get/set time, get/set tz.offset, channels\r\n  ->   System:   save, ver, board, get/set leds, get/set sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-gps, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot\r\n").await;
+            let _ = sender.send(b"  -> Commands:\r\n  ->   Identity: get/set name, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr/radio.rxgain/cad/int.thresh/agc.reset.interval/rxdelay/txdelay/direct.txdelay, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, gps advert, get/set time, get/set tz.offset, channels\r\n  ->   System:   save, ver, board, get/set leds, get/set sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-gps, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot\r\n").await;
         }
         _ => {
             let mut out = heapless::String::<264>::new();
@@ -826,6 +826,119 @@ fn dispatch_sync_cli(
                 } else {
                     "OK - sound is now OFF\r\n"
                 });
+            }
+        }
+        "get radio.rxgain" => {
+            let on = RADIO_SETTINGS.lock(|r| r.borrow().rx_boosted_gain);
+            let _ = write!(out, "> {}\r\n", if on { "on" } else { "off" });
+        }
+        s if s.starts_with("set radio.rxgain ") => {
+            let val = s["set radio.rxgain ".len()..].trim();
+            let enabled = val.starts_with("on");
+            RADIO_SETTINGS.lock(|r| r.borrow_mut().rx_boosted_gain = enabled);
+            host.request_save_config();
+            host.request_radio_config();
+            let _ = out.push_str("OK\r\n");
+        }
+        "get cad" => {
+            let on = RADIO_SETTINGS.lock(|r| r.borrow().cad_enabled);
+            let _ = write!(out, "> {}\r\n", if on { "on" } else { "off" });
+        }
+        s if s.starts_with("set cad ") => {
+            let val = s["set cad ".len()..].trim();
+            let enabled = val.starts_with("on");
+            RADIO_SETTINGS.lock(|r| r.borrow_mut().cad_enabled = enabled);
+            host.request_save_config();
+            host.request_radio_config();
+            let _ = out.push_str("OK\r\n");
+        }
+        "get int.thresh" => {
+            let thresh = RADIO_SETTINGS.lock(|r| r.borrow().interference_threshold);
+            let _ = write!(out, "> {}\r\n", thresh);
+        }
+        s if s.starts_with("set int.thresh ") => {
+            let val = s["set int.thresh ".len()..].trim();
+            let thresh = val.parse::<i32>().unwrap_or(0).clamp(0, 255) as u8;
+            RADIO_SETTINGS.lock(|r| r.borrow_mut().interference_threshold = thresh);
+            host.request_save_config();
+            let _ = out.push_str("OK\r\n");
+        }
+        "get agc.reset.interval" => {
+            let secs = RADIO_SETTINGS.lock(|r| (r.borrow().agc_reset_interval_4s as u16) * 4);
+            let _ = write!(out, "> {}\r\n", secs);
+        }
+        s if s.starts_with("set agc.reset.interval ") => {
+            let val = s["set agc.reset.interval ".len()..].trim();
+            let secs = val.parse::<i32>().unwrap_or(0).clamp(0, 255 * 4) as u16;
+            let units = (secs / 4) as u8;
+            RADIO_SETTINGS.lock(|r| r.borrow_mut().agc_reset_interval_4s = units);
+            host.request_radio_config();
+            host.request_save_config();
+            let _ = write!(out, "OK - interval rounded to {}\r\n", (units as u16) * 4);
+        }
+        "get rxdelay" => {
+            let d = RADIO_SETTINGS.lock(|r| r.borrow().rx_delay_base);
+            let _ = write!(out, "> {:.2}\r\n", d);
+        }
+        s if s.starts_with("set rxdelay ") => {
+            let val = s["set rxdelay ".len()..].trim();
+            match val
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=crate::state::RX_DELAY_BASE_MAX).contains(v))
+            {
+                Some(d) => {
+                    RADIO_SETTINGS.lock(|r| r.borrow_mut().rx_delay_base = d);
+                    node.rx_delay_ms = (d * 1000.0 + 0.5) as u32;
+                    host.request_save_config();
+                    let _ = out.push_str("OK\r\n");
+                }
+                None => {
+                    let _ = out.push_str("Error, must be 0-20\r\n");
+                }
+            }
+        }
+        "get txdelay" => {
+            let d = RADIO_SETTINGS.lock(|r| r.borrow().tx_delay_factor);
+            let _ = write!(out, "> {:.2}\r\n", d);
+        }
+        s if s.starts_with("set txdelay ") => {
+            let val = s["set txdelay ".len()..].trim();
+            match val
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=crate::state::TX_DELAY_FACTOR_MAX).contains(v))
+            {
+                Some(d) => {
+                    RADIO_SETTINGS.lock(|r| r.borrow_mut().tx_delay_factor = d);
+                    host.request_radio_config();
+                    host.request_save_config();
+                    let _ = out.push_str("OK\r\n");
+                }
+                None => {
+                    let _ = out.push_str("Error, must be 0-2\r\n");
+                }
+            }
+        }
+        "get direct.txdelay" => {
+            let d = RADIO_SETTINGS.lock(|r| r.borrow().direct_tx_delay_factor);
+            let _ = write!(out, "> {:.2}\r\n", d);
+        }
+        s if s.starts_with("set direct.txdelay ") => {
+            let val = s["set direct.txdelay ".len()..].trim();
+            match val
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=crate::state::TX_DELAY_FACTOR_MAX).contains(v))
+            {
+                Some(d) => {
+                    RADIO_SETTINGS.lock(|r| r.borrow_mut().direct_tx_delay_factor = d);
+                    host.request_save_config();
+                    let _ = out.push_str("OK\r\n");
+                }
+                None => {
+                    let _ = out.push_str("Error, must be 0-2\r\n");
+                }
             }
         }
         "get refresh.interval" | "get display.refresh" => {
@@ -2170,4 +2283,42 @@ mod tests {
         assert_eq!(got, "XX|> 0.0");
     }
 
+
+    #[test]
+    fn radio_tuning_cli_commands() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_radio = RADIO_SETTINGS.lock(|r| *r.borrow());
+        let host = MaxHost { vectors: false };
+
+        let (_, got) = stats_reply("set radio.rxgain off", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get radio.rxgain", &host);
+        assert_eq!(got, "XX|> off");
+        let (_, got) = stats_reply("set cad off", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get cad", &host);
+        assert_eq!(got, "XX|> off");
+        let (_, got) = stats_reply("set int.thresh 14", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get int.thresh", &host);
+        assert_eq!(got, "XX|> 14");
+        let (_, got) = stats_reply("set agc.reset.interval 20", &host);
+        assert_eq!(got, "XX|OK - interval rounded to 20");
+        let (_, got) = stats_reply("get agc.reset.interval", &host);
+        assert_eq!(got, "XX|> 20");
+        let (_, got) = stats_reply("set rxdelay 1.5", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get rxdelay", &host);
+        assert_eq!(got, "XX|> 1.50");
+        let (_, got) = stats_reply("set txdelay 0.75", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get txdelay", &host);
+        assert_eq!(got, "XX|> 0.75");
+        let (_, got) = stats_reply("set direct.txdelay 0.30", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get direct.txdelay", &host);
+        assert_eq!(got, "XX|> 0.30");
+
+        RADIO_SETTINGS.lock(|r| *r.borrow_mut() = saved_radio);
+    }
 }

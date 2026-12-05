@@ -52,6 +52,7 @@ pub enum Register {
     SynchTimeout = 0x0706,
     Syncword = 0x06C0,              // Syncword values
     LoRaSyncword = 0x0740,          // LoRa Syncword value
+    LoRaHeaderCrc = 0x076B,         // LoRa RX explicit header CRC flag (bit 4)
     GeneratedRandomNumber = 0x0819, //32-bit generated random number
     AnaLNA = 0x08E2,                // disable the LNA
     AnaMixer = 0x08E5,              // disable the mixer

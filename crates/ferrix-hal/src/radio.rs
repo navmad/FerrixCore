@@ -30,6 +30,10 @@ pub struct LoraConfig {
     pub preamble_length: u16,
     /// Listen in duty-cycle/sniff mode instead of continuous RX.
     pub rx_duty_cycle: bool,
+    /// Enable SX126x RX boosted gain (`0x96`) vs power-saving gain (`0x94`).
+    pub rx_boost: bool,
+    /// Run hardware CAD before transmitting.
+    pub cad_enabled: bool,
 }
 
 impl Default for LoraConfig {
@@ -42,6 +46,8 @@ impl Default for LoraConfig {
             coding_rate: 5,
             preamble_length: 32,
             rx_duty_cycle: false,
+            rx_boost: true,
+            cad_enabled: true,
         }
     }
 }
@@ -117,6 +123,12 @@ pub trait RadioDevice {
     /// (`-236` = `-118.0 dBm`), returning `None` if sampling was skipped
     /// (duty-cycle sleep, active RX/TX, or radio error).
     async fn sample_rssi_half_db(&mut self) -> Option<i16> {
+        None
+    }
+
+    /// Take a single instantaneous RSSI reading in dBm for pre-TX interference
+    /// detection, returning `None` if the radio is not actively listening.
+    async fn read_rssi_inst_dbm(&mut self) -> Option<i16> {
         None
     }
 

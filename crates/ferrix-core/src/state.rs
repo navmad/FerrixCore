@@ -18,6 +18,15 @@ use crate::types::{
 
 type SharedRawMutex = CriticalSectionRawMutex;
 
+/// Maximum allowed SNR-scored flood RX delay base (`set rxdelay`, tuning params).
+pub const RX_DELAY_BASE_MAX: f32 = 20.0;
+/// Maximum allowed TX delay multiplier (`set txdelay` and `set direct.txdelay`).
+pub const TX_DELAY_FACTOR_MAX: f32 = 2.0;
+/// Default flood TX delay factor (`0.5` = 1x base slot width).
+pub const DEFAULT_TX_DELAY_FACTOR: f32 = 0.5;
+/// Default direct-hop forwarding delay factor.
+pub const DEFAULT_DIRECT_TX_DELAY_FACTOR: f32 = 0.2;
+
 pub static RADIO_SETTINGS: Mutex<SharedRawMutex, RefCell<RadioSettings>> =
     Mutex::new(RefCell::new(RadioSettings {
         frequency_hz: 910_525_000,
@@ -31,6 +40,13 @@ pub static RADIO_SETTINGS: Mutex<SharedRawMutex, RefCell<RadioSettings>> =
         path_hash_mode: 0,
         rx_duty_cycle: false,
         airtime_factor_tenths: 90,
+        rx_boosted_gain: true,
+        cad_enabled: true,
+        interference_threshold: 0,
+        agc_reset_interval_4s: 0,
+        rx_delay_base: 0.0,
+        tx_delay_factor: DEFAULT_TX_DELAY_FACTOR,
+        direct_tx_delay_factor: DEFAULT_DIRECT_TX_DELAY_FACTOR,
     }));
 
 /// Frequencies where off-grid client repeat is permitted.
