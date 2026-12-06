@@ -32,11 +32,15 @@ pub fn battery_percentage() -> u8 {
     ferrix_core::battery::millivolts_to_percentage(battery_millivolts())
 }
 
+/// nRF52 SAADC full-scale input voltage in mV (0.6 V internal ref / (1/6) gain).
+pub const ADC_FULL_SCALE_MV: f32 = 3600.0;
+
 /// Average [`SAMPLES`] conversions and scale to millivolts.
 ///
-/// `scale_num` is the board's `raw * scale_num / 4096` factor (see
-/// `ferrix_core::battery::adc_raw_to_millivolts`). Returns `None` on a timeout
-/// or an implausible reading.
+/// `scale_num` is the board's default `raw * scale_num / 4096` factor (see
+/// `ferrix_core::battery::adc_raw_to_millivolts`). When the user sets a non-zero
+/// `adc.multiplier`, it overrides the board default (`multiplier * 3600`).
+/// Returns `None` on a timeout or an implausible reading.
 pub async fn sample_adc_mv(adc: &mut Saadc<'static, 1>, scale_num: u32) -> Option<u16> {
     let mut buf = [0i16; 1];
     let mut sum: u32 = 0;
@@ -47,6 +51,12 @@ pub async fn sample_adc_mv(adc: &mut Saadc<'static, 1>, scale_num: u32) -> Optio
         }
     }
     let avg_raw = (sum / SAMPLES as u32) as u16;
-    let mv = ferrix_core::battery::adc_raw_to_millivolts(avg_raw, scale_num);
+    let mult = ferrix_core::state::adc_multiplier();
+    let effective_scale = if mult > 0.0 {
+        (mult * ADC_FULL_SCALE_MV + 0.5) as u32
+    } else {
+        scale_num
+    };
+    let mv = ferrix_core::battery::adc_raw_to_millivolts(avg_raw, effective_scale);
     (mv >= MIN_PLAUSIBLE_BATTERY_MV).then_some(mv)
 }

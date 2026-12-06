@@ -40,7 +40,7 @@ pub static CONFIG_SAVES: core::sync::atomic::AtomicU32 =
 pub static CONFIG_ERASES: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
-const SETTINGS_RECORD_SIZE: usize = 212;
+const SETTINGS_RECORD_SIZE: usize = 248;
 const LEGACY_SETTINGS_V1_SIZE: usize = 188;
 const CHANNEL_RECORD_SIZE: usize = 52;
 
@@ -98,6 +98,8 @@ struct SettingsRecord {
     rx_delay_base: f32,
     tx_delay_factor: f32,
     direct_tx_delay_factor: f32,
+    adc_multiplier: f32,
+    ble_name: [u8; 32],
 }
 
 impl SettingsRecord {
@@ -145,6 +147,8 @@ impl SettingsRecord {
         buf[200..204].copy_from_slice(&self.rx_delay_base.to_le_bytes());
         buf[204..208].copy_from_slice(&self.tx_delay_factor.to_le_bytes());
         buf[208..212].copy_from_slice(&self.direct_tx_delay_factor.to_le_bytes());
+        buf[212..216].copy_from_slice(&self.adc_multiplier.to_le_bytes());
+        buf[216..248].copy_from_slice(&self.ble_name);
         buf
     }
 
@@ -199,6 +203,8 @@ impl SettingsRecord {
             rx_delay_base: f32::from_le_bytes(raw[200..204].try_into().ok()?),
             tx_delay_factor: f32::from_le_bytes(raw[204..208].try_into().ok()?),
             direct_tx_delay_factor: f32::from_le_bytes(raw[208..212].try_into().ok()?),
+            adc_multiplier: f32::from_le_bytes(raw[212..216].try_into().ok()?),
+            ble_name: raw[216..248].try_into().ok()?,
         })
     }
 }
@@ -511,6 +517,8 @@ pub fn init_config(
         crate::state::init_display_refresh_interval_secs(cfg.display_refresh_interval_secs);
         crate::state::init_persist_messages(cfg.persist_messages != 0);
         crate::state::set_tz_offset_hours(cfg.tz_offset_hours);
+        crate::state::set_adc_multiplier(cfg.adc_multiplier);
+        crate::state::set_ble_name(str_from_fixed(&cfg.ble_name));
 
         crate::state::update_prefs(|p| {
             p.scope_name = cfg.flood_scope_name;
@@ -549,6 +557,8 @@ pub fn init_config(
         crate::state::init_display_refresh_interval_secs(0);
         crate::state::init_persist_messages(false);
         crate::state::set_tz_offset_hours(0.0);
+        crate::state::set_adc_multiplier(0.0);
+        crate::state::set_ble_name("");
         BLE_PIN.store(DEFAULT_BLE_PIN, core::sync::atomic::Ordering::Relaxed);
         let mut name = String::<32>::new();
         let _ = name.push_str(default_name);
@@ -562,6 +572,7 @@ pub fn init_config(
 
 fn assemble_settings() -> SettingsRecord {
     let callsign = NODE_CALLSIGN.lock(|c| fixed_str::<32>(c.borrow().as_str()));
+    let ble_name = crate::state::BLE_NAME.lock(|n| fixed_str::<32>(n.borrow().as_str()));
 
     let radio = crate::state::RADIO_SETTINGS.lock(|r| *r.borrow());
     let mut radio_flags = RADIO_FLAG_TX_DELAYS_SET;
@@ -622,6 +633,8 @@ fn assemble_settings() -> SettingsRecord {
         rx_delay_base: radio.rx_delay_base,
         tx_delay_factor: radio.tx_delay_factor,
         direct_tx_delay_factor: radio.direct_tx_delay_factor,
+        adc_multiplier: crate::state::adc_multiplier(),
+        ble_name,
     }
 }
 
@@ -683,7 +696,7 @@ mod tests {
 
     #[test]
     fn record_sizes_match_layout() {
-        assert_eq!(SETTINGS_RECORD_SIZE, 212);
+        assert_eq!(SETTINGS_RECORD_SIZE, 248);
         assert_eq!(CHANNEL_RECORD_SIZE, 52);
     }
 
@@ -727,6 +740,8 @@ mod tests {
             rx_delay_base: 1.5,
             tx_delay_factor: 0.75,
             direct_tx_delay_factor: 0.25,
+            adc_multiplier: 2.05,
+            ble_name: fixed_str::<32>("CustomBLE"),
         };
         let bytes = rec.encode();
         assert_eq!(&bytes[0..4], &CONFIG_MAGIC.to_le_bytes());
@@ -754,10 +769,14 @@ mod tests {
         assert_eq!(decoded.rx_delay_base, 1.5);
         assert_eq!(decoded.tx_delay_factor, 0.75);
         assert_eq!(decoded.direct_tx_delay_factor, 0.25);
-        // Legacy 196-byte records keep tz_offset_hours and zero-default radio fields.
+        assert_eq!(decoded.adc_multiplier, 2.05);
+        assert_eq!(str_from_fixed(&decoded.ble_name), "CustomBLE");
+        // Legacy 196-byte records keep tz_offset_hours and zero-default radio, ADC, and BLE name fields.
         let legacy_196 = SettingsRecord::decode(&bytes[..196]).expect("decode 196B");
         assert_eq!(legacy_196.tz_offset_hours, -3.5);
         assert_eq!(legacy_196.radio_flags, 0);
+        assert_eq!(legacy_196.adc_multiplier, 0.0);
+        assert_eq!(str_from_fixed(&legacy_196.ble_name), "");
 
         // Legacy 192-byte v1 records keep persist_messages and default tz_offset_hours to 0.0.
         let legacy_192 = SettingsRecord::decode(&bytes[..192]).expect("decode 192B v1");

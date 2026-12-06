@@ -425,6 +425,49 @@ pub fn format_local_hhmm(epoch: u64) -> heapless::String<8> {
     out
 }
 
+/// Maximum BLE advertising Complete Local Name payload (31-byte scan response minus 2-byte AD header).
+pub const BLE_NAME_MAX: usize = 29;
+
+/// Custom BLE advertising name (empty = default `MeshCore-<callsign>`).
+pub static BLE_NAME: Mutex<SharedRawMutex, RefCell<heapless::String<32>>> =
+    Mutex::new(RefCell::new(heapless::String::new()));
+
+pub fn ble_name() -> heapless::String<32> {
+    BLE_NAME.lock(|n| n.borrow().clone())
+}
+
+pub fn set_ble_name(name: &str) {
+    BLE_NAME.lock(|n| {
+        let mut s = n.borrow_mut();
+        s.clear();
+        let _ = s.push_str(&name[..name.floor_char_boundary(name.len().min(BLE_NAME_MAX))]);
+    });
+}
+
+/// Maximum allowed battery ADC multiplier override (`0.0` = board default).
+pub const ADC_MULTIPLIER_MAX: f32 = 10.0;
+
+/// Battery ADC multiplier override (`0.0` = board default, `0.0..=ADC_MULTIPLIER_MAX`).
+static ADC_MULTIPLIER_BITS: AtomicU32 = AtomicU32::new(0);
+
+pub fn adc_multiplier() -> f32 {
+    let v = f32::from_bits(ADC_MULTIPLIER_BITS.load(Ordering::Relaxed));
+    if v.is_finite() && (0.0..=ADC_MULTIPLIER_MAX).contains(&v) {
+        v
+    } else {
+        0.0
+    }
+}
+
+pub fn set_adc_multiplier(mult: f32) {
+    let clean = if mult.is_finite() && (0.0..=ADC_MULTIPLIER_MAX).contains(&mult) && mult != 0.0 {
+        mult
+    } else {
+        0.0
+    };
+    ADC_MULTIPLIER_BITS.store(clean.to_bits(), Ordering::Relaxed);
+}
+
 pub const DEFAULT_PUBLIC_SECRET: [u8; 16] = [
     0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72,
 ];

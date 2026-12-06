@@ -112,6 +112,10 @@ pub trait CliHost: CompanionHost {
     fn advert_slots(&self) -> usize;
     fn reboot_to_bootloader(&self) -> !;
     fn reboot_to_ota_dfu(&self) -> !;
+    /// Default board battery ADC multiplier (`0.0` if unsupported).
+    fn default_adc_multiplier(&self) -> f32 {
+        0.0
+    }
     /// One-line board description for the `board` command.
     fn board_line(&self) -> &'static str;
 }
@@ -473,7 +477,7 @@ pub async fn handle_text_cli<W: TextSink>(
             let _ = sender.send(b"  -> OK (Config saved to flash)\r\n").await;
         }
         "help" => {
-            let _ = sender.send(b"  -> Commands:\r\n  ->   Identity: get/set name, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr/radio.rxgain/cad/int.thresh/agc.reset.interval/rxdelay/txdelay/direct.txdelay, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, get/set advert.loc, get/set time, get/set tz.offset, channels\r\n  ->   System:   save, ver, board, get/set leds, get/set buzzer/sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-gps, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot\r\n").await;
+            let _ = sender.send(b"  -> Commands:\r\n  ->   Identity: get/set name, get/set ble.name, set pin, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr/radio.rxgain/cad/int.thresh/agc.reset.interval/rxdelay/txdelay/direct.txdelay, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, get/set advert.loc, get/set time, get/set tz.offset, channels\r\n  ->   System:   save, ver, board, get/set adc.multiplier, get/set leds, get/set buzzer/sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-gps, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot\r\n").await;
         }
         _ => {
             let mut out = heapless::String::<264>::new();
@@ -591,6 +595,100 @@ fn dispatch_sync_cli(
                 let _ = out.push_str("  -> OK\r\n");
             } else {
                 let _ = out.push_str("  -> Error, bad chars\r\n");
+            }
+        }
+        "get ble.name" => {
+            let custom = crate::state::ble_name();
+            if !custom.is_empty() {
+                let _ = write!(out, "> {}\r\n", custom.as_str());
+            } else {
+                let callsign = crate::state::NODE_CALLSIGN.lock(|c| c.borrow().clone());
+                let _ = write!(out, "> MeshCore-{}\r\n", callsign.as_str());
+            }
+        }
+        "set ble.name" => {
+            crate::state::set_ble_name("");
+            host.request_save_config();
+            let callsign = crate::state::NODE_CALLSIGN.lock(|c| c.borrow().clone());
+            let _ = write!(
+                out,
+                "> BLE name reset to MeshCore-{} (reboot to apply)\r\n",
+                callsign.as_str()
+            );
+        }
+        s if s.starts_with("set ble.name ") => {
+            let new_name = s["set ble.name ".len()..].trim();
+            if new_name.len() > crate::state::BLE_NAME_MAX {
+                let _ = write!(
+                    out,
+                    "Error: max {} bytes\r\n",
+                    crate::state::BLE_NAME_MAX
+                );
+            } else if is_valid_name(new_name) {
+                crate::state::set_ble_name(new_name);
+                host.request_save_config();
+                let _ = write!(out, "> BLE name is now {} (reboot to apply)\r\n", new_name);
+            } else {
+                let _ = out.push_str("Error, bad chars\r\n");
+            }
+        }
+        s if s.starts_with("set pin ") => {
+            let arg = s["set pin ".len()..].trim();
+            match arg.parse::<u32>() {
+                Ok(raw) if raw == 0 || (100_000..=999_999).contains(&raw) => {
+                    // Zero resets to the default static passkey rather than
+                    // programming an unusable all-zero passkey.
+                    let pin = if raw == 0 {
+                        crate::state::DEFAULT_BLE_PIN
+                    } else {
+                        raw
+                    };
+                    save_and_wait = crate::state::BLE_PIN
+                        .swap(pin, core::sync::atomic::Ordering::Relaxed)
+                        != pin;
+                    let _ = write!(out, "> pin is now {:06} (reboot to apply)\r\n", pin);
+                }
+                _ => {
+                    let _ = out.push_str("Error: pin must be 0 or 100000-999999\r\n");
+                }
+            }
+        }
+        "get adc.multiplier" => {
+            let override_mult = crate::state::adc_multiplier();
+            let mult = if override_mult > 0.0 {
+                override_mult
+            } else {
+                host.default_adc_multiplier()
+            };
+            if mult <= 0.0 {
+                let _ = out.push_str("Error: unsupported\r\n");
+            } else {
+                let _ = write!(out, "> {:.3}\r\n", mult);
+            }
+        }
+        s if s.starts_with("set adc.multiplier ") => {
+            let arg = s["set adc.multiplier ".len()..].trim();
+            if host.default_adc_multiplier() <= 0.0 {
+                let _ = out.push_str("Error: unsupported\r\n");
+            } else {
+                match arg
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.0..=crate::state::ADC_MULTIPLIER_MAX).contains(v))
+                {
+                    Some(mult) => {
+                        crate::state::set_adc_multiplier(mult);
+                        host.request_save_config();
+                        if mult == 0.0 {
+                            let _ = out.push_str("OK - using default board multiplier\r\n");
+                        } else {
+                            let _ = write!(out, "OK - multiplier set to {:.3}\r\n", mult);
+                        }
+                    }
+                    None => {
+                        let _ = out.push_str("Error, must be from 0 to 10\r\n");
+                    }
+                }
             }
         }
         "ver" => {
@@ -1553,9 +1651,15 @@ fn dispatch_sync_cli(
                 }
                 3 => {
                     let connected = crate::state::BLE_CONNECTED.load(Ordering::Relaxed);
-                    let callsign = crate::storage::get_callsign();
-                    let _ = out.push_str("  -> {\"state\":\"active\",\"name\":\"MeshCore-");
-                    write_json_escaped(out, callsign.as_str());
+                    let custom = crate::state::ble_name();
+                    if !custom.is_empty() {
+                        let _ = out.push_str("  -> {\"state\":\"active\",\"name\":\"");
+                        write_json_escaped(out, custom.as_str());
+                    } else {
+                        let callsign = crate::storage::get_callsign();
+                        let _ = out.push_str("  -> {\"state\":\"active\",\"name\":\"MeshCore-");
+                        write_json_escaped(out, callsign.as_str());
+                    }
                     let _ = write!(
                         out,
                         "\",\"connected\":{},\"bonds\":{},\"loaded\":{},\"saved\":{},\"errors\":{},\"last_err\":{},\"recov\":{}}}\r\n",
@@ -1945,6 +2049,7 @@ mod tests {
         fn set_tx_slot_override(&self, _ms: u32) {}
         fn clear_radio_stats(&self) {}
         fn advert_slots(&self) -> usize { 0 }
+        fn default_adc_multiplier(&self) -> f32 { 1.70 }
         fn reboot_to_bootloader(&self) -> ! { panic!("bootloader") }
         fn reboot_to_ota_dfu(&self) -> ! { panic!("ota") }
         fn board_line(&self) -> &'static str { "test" }
@@ -2313,11 +2418,97 @@ mod tests {
 
 
     #[test]
-    fn radio_tuning_cli_commands() {
+    fn radio_and_device_cli_commands() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_radio = RADIO_SETTINGS.lock(|r| *r.borrow());
+        let saved_ble = crate::state::ble_name();
+        let saved_pin = BLE_PIN.load(Relaxed);
+        let saved_adc = crate::state::adc_multiplier();
+        let saved_buzzer = crate::state::buzzer_enabled();
         let host = MaxHost { vectors: false };
 
+        // ble.name
+        crate::state::set_ble_name("");
+        let (_, got) = stats_reply("get ble.name", &host);
+        assert!(got.starts_with("XX|> MeshCore-"), "unexpected default ble.name: {got}");
+        let (_, got) = stats_reply("set ble.name MyNode", &host);
+        assert_eq!(got, "XX|> BLE name is now MyNode (reboot to apply)");
+        let (_, got) = stats_reply("get ble.name", &host);
+        assert_eq!(got, "XX|> MyNode");
+        let (_, got) = stats_reply("set ble.name bad:name", &host);
+        assert!(got.contains("Error"));
+        let name_29 = "12345678901234567890123456789";
+        assert_eq!(name_29.len(), crate::state::BLE_NAME_MAX);
+        let (_, got) = stats_reply(&std::format!("set ble.name {name_29}"), &host);
+        assert_eq!(
+            got,
+            std::format!("XX|> BLE name is now {name_29} (reboot to apply)")
+        );
+        let (_, got) = stats_reply("set ble.name 123456789012345678901234567890", &host);
+        assert!(got.contains("Error"));
+        assert_eq!(crate::state::ble_name().as_str(), name_29);
+        let (_, got) = stats_reply("set ble.name 1234567890123456789012345678901", &host);
+        assert!(got.contains("Error"));
+        assert_eq!(crate::state::ble_name().as_str(), name_29);
+        let (_, got) = stats_reply("set ble.name", &host);
+        assert!(got.starts_with("XX|> BLE name reset to MeshCore-"), "got: {got}");
+        assert!(crate::state::ble_name().is_empty());
+
+        // set pin
+        let (_, got) = stats_reply("set pin 654321", &host);
+        assert_eq!(got, "XX|> pin is now 654321 (reboot to apply)");
+        assert_eq!(BLE_PIN.load(Relaxed), 654321);
+        let (_, got) = stats_reply("set pin 0", &host);
+        assert_eq!(got, "XX|> pin is now 123456 (reboot to apply)");
+        assert_eq!(BLE_PIN.load(Relaxed), 123456);
+        let (_, got) = stats_reply("set pin 12345", &host);
+        assert!(got.contains("Error"));
+
+        // adc.multiplier
+        let (_, got) = stats_reply("set adc.multiplier 1.75", &host);
+        assert!(got.contains("OK"));
+        assert!((crate::state::adc_multiplier() - 1.75).abs() < 0.001);
+        let (_, got) = stats_reply("get adc.multiplier", &host);
+        assert_eq!(got, "XX|> 1.750");
+        let (_, got) = stats_reply("set adc.multiplier 0", &host);
+        assert!(got.contains("default"));
+        assert_eq!(crate::state::adc_multiplier(), 0.0);
+        let (_, got) = stats_reply("set adc.multiplier 99", &host);
+        assert!(got.contains("Error"));
+
+        // buzzer
+        let (_, got) = stats_reply("set buzzer off", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(!crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer 1", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer 0", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(!crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer true", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer false", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(!crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer on", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer maybe", &host);
+        assert_eq!(got, "XX|Error: state must be on or off");
+
+        // advert.loc
+        let (_, got) = stats_reply("set advert.loc share", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get advert.loc", &host);
+        assert_eq!(got, "XX|> share");
+        let (_, got) = stats_reply("set advert.loc none", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get advert.loc", &host);
+        assert_eq!(got, "XX|> none");
+
+        // Radio preference commands
         let (_, got) = stats_reply("set radio.rxgain off", &host);
         assert_eq!(got, "XX|OK");
         let (_, got) = stats_reply("get radio.rxgain", &host);
@@ -2347,33 +2538,12 @@ mod tests {
         let (_, got) = stats_reply("get direct.txdelay", &host);
         assert_eq!(got, "XX|> 0.30");
 
+        // Restore global state.
         RADIO_SETTINGS.lock(|r| *r.borrow_mut() = saved_radio);
-    }
-
-    #[test]
-    fn buzzer_and_advert_loc_cli_commands() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let saved_buzzer = crate::state::buzzer_enabled();
-        let host = MaxHost { vectors: false };
-
-        let (_, got) = stats_reply("set buzzer off", &host);
-        assert_eq!(got, "XX|OK");
-        assert!(!crate::state::buzzer_enabled());
-        let (_, got) = stats_reply("set buzzer on", &host);
-        assert_eq!(got, "XX|OK");
-        assert!(crate::state::buzzer_enabled());
-        let (_, got) = stats_reply("set buzzer maybe", &host);
-        assert_eq!(got, "XX|Error: state must be on or off");
-
-        let (_, got) = stats_reply("set advert.loc share", &host);
-        assert_eq!(got, "XX|OK");
-        let (_, got) = stats_reply("get advert.loc", &host);
-        assert_eq!(got, "XX|> share");
-        let (_, got) = stats_reply("set advert.loc none", &host);
-        assert_eq!(got, "XX|OK");
-        let (_, got) = stats_reply("get advert.loc", &host);
-        assert_eq!(got, "XX|> none");
-
+        crate::state::set_ble_name(saved_ble.as_str());
+        BLE_PIN.store(saved_pin, Relaxed);
+        crate::state::set_adc_multiplier(saved_adc);
         crate::state::set_buzzer_enabled(saved_buzzer);
     }
+
 }

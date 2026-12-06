@@ -29,15 +29,22 @@ fn softdevice_active() -> bool {
 pub struct NrfCompanionHost {
     board_line: &'static str,
     external_profile: bool,
+    default_adc_scale: u32,
 }
 
 impl NrfCompanionHost {
     /// `board_line` is the CLI's board description; `external_profile` is
-    /// `true` when contacts and messages live on external flash.
-    pub const fn new(board_line: &'static str, external_profile: bool) -> Self {
+    /// `true` when contacts and messages live on external flash;
+    /// `default_adc_scale` is the board's `BATTERY_ADC_SCALE` numerator.
+    pub const fn new(
+        board_line: &'static str,
+        external_profile: bool,
+        default_adc_scale: u32,
+    ) -> Self {
         Self {
             board_line,
             external_profile,
+            default_adc_scale,
         }
     }
 }
@@ -81,6 +88,14 @@ impl CompanionHost for NrfCompanionHost {
 
     fn advert_remember(&self, pub_key: &[u8; 32], payload: &[u8]) {
         ferrix_core::storage::adverts::remember(pub_key, payload);
+    }
+
+    fn gps_enabled(&self) -> bool {
+        crate::gnss::gps_enabled()
+    }
+
+    fn set_gps_enabled(&self, on: bool) {
+        crate::gnss::set_gps_enabled(on);
     }
 
     fn reboot(&self) -> ! {
@@ -189,6 +204,10 @@ impl CliHost for NrfCompanionHost {
             softdevice_active(),
             crate::reset::BootloaderMode::BleOta,
         )
+    }
+
+    fn default_adc_multiplier(&self) -> f32 {
+        self.default_adc_scale as f32 / crate::battery::ADC_FULL_SCALE_MV
     }
 
     fn board_line(&self) -> &'static str {

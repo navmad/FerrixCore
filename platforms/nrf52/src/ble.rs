@@ -437,15 +437,23 @@ pub async fn ble_companion_task(
         set_static_passkey(BLE_PIN.load(Ordering::Relaxed));
 
         const NAME_PREFIX: &[u8] = b"MeshCore-";
-        const BLE_NAME_MAX: usize = 29;
-        let callsign = ferrix_core::storage::get_callsign();
+        use ferrix_core::state::BLE_NAME_MAX;
+        let custom_name = ferrix_core::state::ble_name();
         let mut name_buf = [0u8; BLE_NAME_MAX];
-        let callsign_bytes = callsign.as_bytes();
-        let copy_len = callsign_bytes.len().min(BLE_NAME_MAX - NAME_PREFIX.len());
-        name_buf[..NAME_PREFIX.len()].copy_from_slice(NAME_PREFIX);
-        name_buf[NAME_PREFIX.len()..NAME_PREFIX.len() + copy_len]
-            .copy_from_slice(&callsign_bytes[..copy_len]);
-        let name = &name_buf[..NAME_PREFIX.len() + copy_len];
+        let name_len = if !custom_name.is_empty() {
+            let cut = custom_name.floor_char_boundary(custom_name.len().min(BLE_NAME_MAX));
+            name_buf[..cut].copy_from_slice(&custom_name.as_bytes()[..cut]);
+            cut
+        } else {
+            let callsign = ferrix_core::storage::get_callsign();
+            let max_cs = BLE_NAME_MAX - NAME_PREFIX.len();
+            let cut = callsign.floor_char_boundary(callsign.len().min(max_cs));
+            name_buf[..NAME_PREFIX.len()].copy_from_slice(NAME_PREFIX);
+            name_buf[NAME_PREFIX.len()..NAME_PREFIX.len() + cut]
+                .copy_from_slice(&callsign.as_bytes()[..cut]);
+            NAME_PREFIX.len() + cut
+        };
+        let name = &name_buf[..name_len];
 
         let mut scan_data = [0u8; 31];
         scan_data[0] = (name.len() + 1) as u8;
