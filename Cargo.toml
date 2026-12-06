@@ -22,7 +22,7 @@ members = [
 default-members = ["firmware/thinknode-m1-companion"]
 
 [workspace.package]
-version = "1.18.5"
+version = "1.19.0"
 edition = "2021"
 
 [workspace.dependencies]

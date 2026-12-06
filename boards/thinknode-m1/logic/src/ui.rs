@@ -22,7 +22,7 @@ use crate::framebuffer::{EpdFrameBuffer, EPD_WIDTH};
 
 pub const PAGE_COUNT: u8 = 9;
 pub const FIRMWARE_VERSION: &str = ferrix_core::version::FIRMWARE_VERSION;
-pub const PROTOCOL_VERSION: &str = "MeshCore v1.18";
+pub const PROTOCOL_VERSION: &str = "MeshCore v1.19";
 
 pub const SEPARATOR_Y: i32 = 30;
 pub const ACTION_SEP_Y: i32 = 162;

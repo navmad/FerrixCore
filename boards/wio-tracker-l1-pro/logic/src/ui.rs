@@ -32,7 +32,7 @@ use ferrix_sh1106::Framebuffer;
 
 pub const PAGE_COUNT: u8 = 9;
 pub const FIRMWARE_VERSION: &str = ferrix_core::version::FIRMWARE_VERSION;
-pub const PROTOCOL_VERSION: &str = "MeshCore v1.18";
+pub const PROTOCOL_VERSION: &str = "MeshCore v1.19";
 
 const W: i32 = ferrix_sh1106::WIDTH as i32;
 const HERO_W: i32 = 6;
