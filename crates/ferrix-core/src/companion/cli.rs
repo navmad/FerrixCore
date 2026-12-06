@@ -482,7 +482,7 @@ pub async fn handle_text_cli<W: TextSink>(
             let _ = sender.send(b"  -> OK (Config saved to flash)\r\n").await;
         }
         "help" => {
-            let _ = sender.send(b"  -> Commands:\r\n  ->   Identity: get/set name, get/set ble.name, set pin, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr/radio.rxgain/cad/int.thresh/agc.reset.interval/rxdelay/txdelay/direct.txdelay, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, get/set advert.loc, get/set time, get/set tz.offset, channels\r\n  ->   System:   save, ver, board, get/set adc.multiplier, get/set leds, get/set buzzer/sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-gps, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot, poweroff\r\n").await;
+            let _ = sender.send(b"  -> Commands:\r\n  ->   Identity: get/set name, get/set ble.name, set pin, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr/radio.rxgain/cad/int.thresh/agc.reset.interval/rxdelay/txdelay/direct.txdelay, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, get/set advert.loc, get/set time, get/set tz.offset, channels\r\n  ->   GPS:      gps, gps on/off, gps fix, gps once [-s], gps period [<dur>], gps firstfix [<dur>], gps sync, gps fix_stats, gps diag, gps advert [none|share|prefs], stats-gps\r\n  ->   System:   save, ver, board, get/set adc.multiplier, get/set leds, get/set buzzer/sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot, poweroff\r\n").await;
         }
         _ => {
             let mut out = heapless::String::<264>::new();
@@ -1514,13 +1514,85 @@ fn dispatch_sync_cli(
                 storage.external_drops
             );
         }
+        "gps" => {
+            let _ = out.push_str("  -> ");
+            crate::gps::format_status(out);
+            let _ = out.push_str("\r\n");
+        }
+        "gps fix" => {
+            let _ = out.push_str("  -> ");
+            crate::gps::format_fix(out);
+            let _ = out.push_str("\r\n");
+        }
+        s if s == "gps once" || s.starts_with("gps once ") => {
+            let sync = s.contains(" -s");
+            let msg = match crate::gps::start_once(sync) {
+                Ok(ok) => ok,
+                Err(err) => err,
+            };
+            let _ = write!(out, "  -> {}\r\n", msg);
+        }
         "gps on" => {
             host.set_gps_enabled(true);
-            let _ = out.push_str("  -> GPS power on\r\n");
+            host.request_save_config();
+            let _ = out.push_str("  -> OK\r\n");
         }
         "gps off" => {
             host.set_gps_enabled(false);
-            let _ = out.push_str("  -> GPS power off\r\n");
+            host.request_save_config();
+            let _ = out.push_str("  -> OK\r\n");
+        }
+        "gps period" => {
+            let secs = crate::gps::gps_period_secs();
+            if secs == 0 {
+                let _ = out.push_str("  -> > 0 (continuous)\r\n");
+            } else {
+                let _ = write!(out, "  -> > {}\r\n", secs);
+            }
+        }
+        s if s.starts_with("gps period ") => {
+            if let Some(secs) = crate::gps::parse_duration(&s["gps period ".len()..]) {
+                crate::gps::set_gps_period_secs(secs);
+                host.set_gps_enabled(true);
+                host.request_save_config();
+                let _ = out.push_str("  -> OK\r\n");
+            } else {
+                let _ = out.push_str("  -> Error, invalid gps period\r\n");
+            }
+        }
+        "gps firstfix" => {
+            let secs = crate::gps::gps_first_fix_timeout_secs();
+            if secs == 0 {
+                let _ = out.push_str("  -> > 0 (no limit)\r\n");
+            } else {
+                let _ = write!(out, "  -> > {}\r\n", secs);
+            }
+        }
+        s if s.starts_with("gps firstfix ") => {
+            match crate::gps::parse_duration(&s["gps firstfix ".len()..]) {
+                Some(secs) if secs <= crate::gps::MAX_FIRST_FIX_TIMEOUT_SECS => {
+                    crate::gps::set_gps_first_fix_timeout_secs(secs);
+                    host.request_save_config();
+                    let _ = out.push_str("  -> OK\r\n");
+                }
+                _ => {
+                    let _ = out.push_str("  -> Error, invalid first fix timeout\r\n");
+                }
+            }
+        }
+        "gps sync" => {
+            crate::gps::request_time_sync();
+            let _ = out.push_str("  -> OK\r\n");
+        }
+        "gps fix_stats" => {
+            let _ = out.push_str("  -> ");
+            crate::gps::format_fix_stats(out);
+            let _ = out.push_str("\r\n");
+        }
+        "gps diag" => {
+            let _ = out.push_str("  -> ");
+            crate::gps::format_diag(out);
+            let _ = out.push_str("\r\n");
         }
         "gps advert" | "get advert.loc" => {
             let mode = match crate::state::prefs().advert_loc_policy {
@@ -1616,7 +1688,7 @@ fn dispatch_sync_cli(
                 (reason & 0x2) != 0
             );
         }
-        "stats-gps" | "gps" => {
+        "stats-gps" => {
             let g = crate::state::gps_state();
             let now = embassy_time::Instant::now().as_millis() as u64;
             let age = now.saturating_sub(g.last_update_ms);
@@ -2421,7 +2493,6 @@ mod tests {
         assert_eq!(got, "XX|> 0.0");
     }
 
-
     #[test]
     fn radio_and_device_cli_commands() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2551,4 +2622,69 @@ mod tests {
         crate::state::set_buzzer_enabled(saved_buzzer);
     }
 
+    #[test]
+    fn gps_cli_commands() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::gps::reset_for_test();
+        let host = MaxHost { vectors: false };
+        let run = |cmd: &str| {
+            let mut node = CompanionNode::new("n", "b", 0, [1; 32], [2; 64], &host);
+            let mut out = String::<256>::new();
+            poll_now(reply(&std::format!("XX|{cmd}"), &mut node, &host, &mut out));
+            out.as_str().to_string()
+        };
+
+        assert_eq!(run("gps"), "XX|> off, continuous");
+        assert_eq!(run("gps fix"), "XX|> No fix");
+        assert_eq!(run("gps period"), "XX|> 0 (continuous)");
+        assert_eq!(run("gps firstfix"), "XX|> 3600");
+
+        assert_eq!(run("gps firstfix 0"), "XX|OK");
+        assert_eq!(run("gps firstfix"), "XX|> 0 (no limit)");
+        assert_eq!(run("gps firstfix 2d"), "XX|Error, invalid first fix timeout");
+
+        assert_eq!(run("gps period 5m"), "XX|OK");
+        assert!(crate::gps::gps_enabled());
+        assert_eq!(crate::gps::gps_period_secs(), 300);
+        assert_eq!(run("gps period"), "XX|> 300");
+        assert_eq!(run("gps period bogus"), "XX|Error, invalid gps period");
+
+        assert_eq!(run("gps"), "XX|> on, waiting, no fix, periodic (300s)");
+        assert_eq!(run("gps once"), "XX|OK - waking gps");
+
+        assert_eq!(run("gps off"), "XX|OK");
+        assert!(!crate::gps::gps_enabled());
+
+        assert_eq!(run("gps once -s"), "XX|OK - turning on and acquiring");
+        assert!(crate::gps::gps_enabled());
+
+        // Hardware switch off blocks `gps once` and reports `off(hw)`.
+        crate::gps::configure_hw_switch(true);
+        crate::gps::poll_hw_switch(false, 1);
+        assert_eq!(run("gps once"), "XX|Error, gps hw switch off");
+        assert_eq!(run("gps"), "XX|> on, off(hw), no fix, periodic (300s)");
+        crate::gps::configure_hw_switch(false);
+
+        // Live fix shows up in `gps`, `gps fix`, `gps fix_stats`, `gps diag`, and `stats-gps`.
+        crate::gps::on_hw_state(true);
+        crate::gps::on_uart_bytes(64, 1);
+        crate::gps::on_sentence(
+            b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47",
+            1,
+        );
+        assert_eq!(run("gps fix"), "XX|> Fix (8 sat): 48.117298, 11.516666");
+        assert_eq!(run("gps sync"), "XX|OK");
+        assert_eq!(run("gps fix_stats"), "XX|> ttf:-/- ok:1 miss:0");
+
+        let diag = run("gps diag");
+        assert!(
+            diag.starts_with("XX|> req:1 en:1 ub:64 ua:0 ok:1 bad:0 na:0 sat:8 fix:0 fa:0 "),
+            "got: {diag}"
+        );
+
+        let stats = run("stats-gps");
+        assert!(stats.starts_with("XX|{\"power\":true,"), "got: {stats}");
+
+        crate::gps::reset_for_test();
+    }
 }

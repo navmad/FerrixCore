@@ -1341,10 +1341,12 @@ pub async fn run<B: AppBoard, R: LoraRadio>(
             bump_app_heartbeat();
             let _ = storage::flush_pending().await;
             bump_app_heartbeat();
-            board.set_gps_enabled(false);
+            ferrix_core::gps::power_off();
             board.set_led(false);
             crate::radio::request_power_off();
             board.prepare_power_off().await;
+            bump_app_heartbeat();
+            let _ = ferrix_core::gps::wait_powered_off(Duration::from_millis(500)).await;
             bump_app_heartbeat();
             let radio_deadline = Instant::now() + crate::radio::power_off_timeout();
             loop {
@@ -1514,6 +1516,7 @@ pub async fn run<B: AppBoard, R: LoraRadio>(
                         (5, 1) => {
                             let on = !board.gps_enabled();
                             board.set_gps_enabled(on);
+                            storage::request_save_config();
                             info!("Input: GPS power {}", if on { "on" } else { "off" });
                         }
                         (5, _) => {

@@ -701,10 +701,12 @@ pub trait CompanionHost: Send + Sync {
     fn advert_remember(&self, pub_key: &[u8; 32], payload: &[u8]);
     /// Return whether GPS is logically enabled (for `CMD_GET_CUSTOM_VARS` and CLI).
     fn gps_enabled(&self) -> bool {
-        false
+        crate::gps::gps_enabled()
     }
     /// Enable or disable GPS (for `CMD_SET_CUSTOM_VAR` and CLI).
-    fn set_gps_enabled(&self, _on: bool) {}
+    fn set_gps_enabled(&self, on: bool) {
+        crate::gps::set_gps_enabled(on);
+    }
     /// Reset the node. Does not return.
     fn reboot(&self) -> !;
 }
