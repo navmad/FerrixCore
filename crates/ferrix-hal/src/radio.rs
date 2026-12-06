@@ -137,6 +137,9 @@ pub trait RadioDevice {
     async fn reset_agc(&mut self) -> bool {
         false
     }
+
+    /// Put the radio into cold sleep before System OFF.
+    async fn sleep(&mut self) {}
 }
 
 /// Generic channel-driven LoRa radio interface used by the mesh engine.

@@ -10,6 +10,7 @@ use embassy_nrf::peripherals::TWISPI1;
 use embassy_nrf::twim::Twim;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use embassy_time::{with_timeout, Duration};
 use ferrix_core::companion::protocol::CompanionNode;
 use ferrix_runtime::app::UiState;
@@ -28,6 +29,9 @@ pub enum DisplayCmd {
     Flush { fb: &'static mut Framebuffer },
     /// Turn the OLED panel on or off without flushing.
     SetOn(bool),
+    /// Turn the OLED panel off for device power-off, signal
+    /// [`DISPLAY_SLEEP_ACK`], and halt further panel updates.
+    PowerOff,
 }
 
 /// Queue of display refresh/power requests processed off the RX/TX loop.
@@ -37,6 +41,9 @@ pub static DISPLAY_CMD: Channel<CriticalSectionRawMutex, DisplayCmd, 2> = Channe
 /// flushing it to the SH1106 panel.
 pub static DISPLAY_RETURN: Channel<CriticalSectionRawMutex, &'static mut Framebuffer, 1> =
     Channel::new();
+
+/// Signalled by [`display_task`] once `DisplayCmd::PowerOff` turns the panel off.
+pub static DISPLAY_SLEEP_ACK: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// Hardware-facing half of the panel owned by [`display_task`] after boot.
 pub struct DisplayPanel {
@@ -76,6 +83,11 @@ pub async fn display_task(mut panel: DisplayPanel) -> ! {
             }
             DisplayCmd::SetOn(on) => {
                 let _ = panel.set_on(on).await;
+            }
+            DisplayCmd::PowerOff => {
+                let _ = panel.set_on(false).await;
+                DISPLAY_SLEEP_ACK.signal(());
+                core::future::pending::<()>().await;
             }
         }
     }

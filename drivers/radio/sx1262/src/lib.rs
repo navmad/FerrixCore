@@ -737,6 +737,16 @@ where
         self.reenter_rx().await;
         reset_ok && self.rx_armed
     }
+
+    async fn sleep(&mut self) {
+        self.rx_armed = false;
+        self.rx_state = RxState::Idle;
+        let _ = embassy_time::with_timeout(Duration::from_millis(500), async {
+            let _ = self.lora.enter_standby().await;
+            let _ = self.lora.sleep(false).await;
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]

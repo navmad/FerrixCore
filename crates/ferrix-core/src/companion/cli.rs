@@ -471,13 +471,18 @@ pub async fn handle_text_cli<W: TextSink>(
             embassy_time::Timer::after_millis(50).await;
             host.reboot();
         }
+        "poweroff" | "shutdown" => {
+            let _ = crate::storage::flush_pending().await;
+            let _ = sender.send(b"  -> Powering off...\r\n").await;
+            crate::command::request_power_off();
+        }
         "save" => {
             host.request_save_config();
             let _ = crate::storage::flush_pending().await;
             let _ = sender.send(b"  -> OK (Config saved to flash)\r\n").await;
         }
         "help" => {
-            let _ = sender.send(b"  -> Commands:\r\n  ->   Identity: get/set name, get/set ble.name, set pin, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr/radio.rxgain/cad/int.thresh/agc.reset.interval/rxdelay/txdelay/direct.txdelay, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, get/set advert.loc, get/set time, get/set tz.offset, channels\r\n  ->   System:   save, ver, board, get/set adc.multiplier, get/set leds, get/set buzzer/sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-gps, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot\r\n").await;
+            let _ = sender.send(b"  -> Commands:\r\n  ->   Identity: get/set name, get/set ble.name, set pin, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr/radio.rxgain/cad/int.thresh/agc.reset.interval/rxdelay/txdelay/direct.txdelay, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, get/set advert.loc, get/set time, get/set tz.offset, channels\r\n  ->   System:   save, ver, board, get/set adc.multiplier, get/set leds, get/set buzzer/sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-gps, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot, poweroff\r\n").await;
         }
         _ => {
             let mut out = heapless::String::<264>::new();

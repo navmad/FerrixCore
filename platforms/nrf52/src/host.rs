@@ -21,10 +21,6 @@ pub fn set_leds_disabled(disabled: bool) {
     }
 }
 
-fn softdevice_active() -> bool {
-    ferrix_core::state::BLE_STATUS.load(Ordering::Relaxed) >= 3
-}
-
 /// Protocol/CLI host shared by nRF52 boards.
 pub struct NrfCompanionHost {
     board_line: &'static str,
@@ -55,7 +51,7 @@ impl CompanionHost for NrfCompanionHost {
     }
 
     fn mcu_temperature_tenths_c(&self) -> Option<i16> {
-        crate::startup::mcu_temperature_tenths_c(softdevice_active())
+        crate::startup::mcu_temperature_tenths_c()
     }
 
     fn set_callsign(&self, name: &str) {
@@ -196,14 +192,11 @@ impl CliHost for NrfCompanionHost {
     }
 
     fn reboot_to_bootloader(&self) -> ! {
-        crate::reset::reboot_to_bootloader(softdevice_active())
+        crate::reset::reboot_to_bootloader()
     }
 
     fn reboot_to_ota_dfu(&self) -> ! {
-        crate::reset::reboot_to_bootloader_mode(
-            softdevice_active(),
-            crate::reset::BootloaderMode::BleOta,
-        )
+        crate::reset::reboot_to_bootloader_mode(crate::reset::BootloaderMode::BleOta)
     }
 
     fn default_adc_multiplier(&self) -> f32 {

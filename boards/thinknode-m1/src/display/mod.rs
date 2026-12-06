@@ -16,6 +16,7 @@ use embassy_nrf::peripherals::TWISPI1;
 use embassy_nrf::spim::Spim;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use embassy_time::Delay;
 use embedded_hal_bus::spi::ExclusiveDevice;
 use ferrix_core::companion::protocol::CompanionNode;
@@ -48,6 +49,9 @@ pub enum DisplayCmd {
     },
     /// Put the panel into deep sleep without refreshing.
     Sleep,
+    /// Put the panel into deep sleep for device power-off, signal
+    /// [`DISPLAY_SLEEP_ACK`], and halt further panel updates.
+    PowerOff,
 }
 
 /// Queue of display refresh/sleep requests processed off the RX/TX loop.
@@ -57,6 +61,9 @@ pub static DISPLAY_CMD: Channel<CriticalSectionRawMutex, DisplayCmd, 2> = Channe
 /// flushing it to the SSD1681 panel.
 pub static DISPLAY_RETURN: Channel<CriticalSectionRawMutex, &'static mut EpdFrameBuffer, 1> =
     Channel::new();
+
+/// Signalled by [`display_task`] once `DisplayCmd::PowerOff` puts the panel to sleep.
+pub static DISPLAY_SLEEP_ACK: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// Hardware-facing half of the panel owned by [`display_task`] after boot.
 pub struct DisplayPanel {
@@ -137,6 +144,11 @@ pub async fn display_task(mut panel: DisplayPanel) -> ! {
             }
             DisplayCmd::Sleep => {
                 let _ = panel.sleep().await;
+            }
+            DisplayCmd::PowerOff => {
+                let _ = panel.sleep().await;
+                DISPLAY_SLEEP_ACK.signal(());
+                core::future::pending::<()>().await;
             }
         }
     }

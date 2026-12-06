@@ -171,8 +171,8 @@ pub fn reset_reason() -> u32 {
 /// Uses `sd_temp_get` (via [`crate::sd_ffi`]) when the S140 SoftDevice is
 /// active (`NRF_TEMP` is a SoftDevice-restricted peripheral), or polls
 /// `pac::TEMP` directly when the SoftDevice is disabled.
-pub fn mcu_temperature_tenths_c(softdevice_active: bool) -> Option<i16> {
-    let raw_quarters: i32 = if softdevice_active {
+pub fn mcu_temperature_tenths_c() -> Option<i16> {
+    let raw_quarters: i32 = if crate::sd_ffi::softdevice_is_enabled() {
         crate::sd_ffi::temp_get_quarters()?
     } else {
         let temp = pac::TEMP;

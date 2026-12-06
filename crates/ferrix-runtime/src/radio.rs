@@ -1,12 +1,13 @@
 //! Radio task: lane scheduling, flood calendar, duty-cycle budget and RX/TX
 //! multiplexing. Hardware access goes through [`RadioDevice`].
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use defmt::{debug, error, info};
 use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use ferrix_core::noise_floor::{AgcWatchdog, NoiseFloorEstimator, NOISE_SAMPLE_INTERVAL_MS};
 use ferrix_core::scheduler::{
@@ -55,6 +56,40 @@ pub fn request_radio_config() -> bool {
         }
     });
     LORA_CFG_CHANNEL.try_send(cfg).is_ok()
+}
+
+static RADIO_POWER_OFF: AtomicBool = AtomicBool::new(false);
+static RADIO_POWERED_OFF: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Put the radio task into cold sleep and halt further RX/TX activity.
+pub fn request_power_off() {
+    RADIO_POWERED_OFF.reset();
+    RADIO_POWER_OFF.store(true, Ordering::Release);
+    // Guarantee room in LORA_CFG_CHANNEL so radio_task wakes immediately even if full.
+    while !request_radio_config() {
+        if LORA_CFG_CHANNEL.try_receive().is_err() {
+            break;
+        }
+    }
+}
+
+/// Compute a power-off wait bound long enough for an in-flight max-size LoRa
+/// transmission at the current SF/BW/CR to finish before entering cold sleep.
+pub fn power_off_timeout() -> Duration {
+    let (sf, bw_khz, cr) = RADIO_SETTINGS.lock(|r| {
+        let s = r.borrow();
+        (s.sf, s.bw_khz, s.cr)
+    });
+    let airtime_ms =
+        ferrix_core::airtime::estimate_airtime_ms(255, sf, bw_khz, cr, preamble_for(sf)) as u64;
+    Duration::from_millis(airtime_ms.saturating_add(2_000).clamp(3_000, 22_000))
+}
+
+/// Wait for the radio task to confirm the chip entered cold sleep, up to `timeout`.
+pub async fn wait_powered_off(timeout: Duration) -> bool {
+    embassy_time::with_timeout(timeout, RADIO_POWERED_OFF.wait())
+        .await
+        .is_ok()
 }
 
 /// LoRa radio adapter implementing `LoraRadio` through the runtime channels.
@@ -221,6 +256,11 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
     let mut next_noise_sample_ms = start_ms.saturating_add(1_000);
 
     loop {
+        if RADIO_POWER_OFF.load(Ordering::Acquire) {
+            device.sleep().await;
+            RADIO_POWERED_OFF.signal(());
+            core::future::pending::<()>().await
+        }
         let mut now = Instant::now().as_millis() as u64;
         // Re-arm RX if no IRQ or watchdog recovery occurred for a minute.
         if now.saturating_sub(last_rx_activity_ms) >= 60_000 {
@@ -904,6 +944,9 @@ pub async fn radio_task<D: RadioDevice>(mut device: D, initial: LoraConfig) -> !
                 }
             }
             Either::First(Either4::Third(cfg)) => {
+                if RADIO_POWER_OFF.load(Ordering::Acquire) {
+                    continue;
+                }
                 let requested = (
                     cfg.frequency_hz,
                     cfg.tx_power_dbm,

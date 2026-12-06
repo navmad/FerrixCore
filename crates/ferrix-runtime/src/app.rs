@@ -5,13 +5,13 @@
 //! companion node and radio are supplied by the board's startup code.
 
 use defmt::info;
-use embassy_futures::select::{select4, Either4};
+use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, Timer};
 use ferrix_core::airtime::estimate_airtime_ms;
-use ferrix_core::command::{push_companion, UsbCommand, USB_COMMAND_CHANNEL};
+use ferrix_core::command::{push_companion, UsbCommand, POWER_OFF_REQUESTED, USB_COMMAND_CHANNEL};
 use ferrix_core::companion::protocol::{self, CompanionNode};
 use ferrix_core::engine::{InboundAction, MeshEngine};
 use ferrix_core::state::*;
@@ -156,6 +156,14 @@ pub trait AppBoard {
     async fn prepare_ota_dfu(&mut self, _node: &CompanionNode<'_>, _ui: &UiState) {}
     /// Reboot into BLE OTA DFU bootloader mode (`GPREGRET = 0xA8`).
     fn reboot_to_ota_dfu(&mut self) -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    /// Shut down board peripherals (display, backlight, etc.) before System OFF.
+    async fn prepare_power_off(&mut self) {}
+    /// Enter System OFF (lowest-power halt until external reset or power cycle).
+    fn power_off(&mut self) -> ! {
         loop {
             core::hint::spin_loop();
         }
@@ -1282,7 +1290,7 @@ pub async fn run<B: AppBoard, R: LoraRadio>(
 
         let wake = select4(
             lora.receive(&mut rx_buf),
-            USB_COMMAND_CHANNEL.receive(),
+            select(USB_COMMAND_CHANNEL.receive(), POWER_OFF_REQUESTED.wait()),
             INPUT_EVENT_CHANNEL.receive(),
             Timer::at(next_deadline),
         )
@@ -1310,7 +1318,7 @@ pub async fn run<B: AppBoard, R: LoraRadio>(
                 snr,
             );
         }
-        Either4::Second(UsbCommand::RebootToOtaDfu) => {
+        Either4::Second(Either::First(UsbCommand::RebootToOtaDfu)) => {
             info!("Entering BLE OTA DFU bootloader...");
             // Let pending BLE ATT write responses, PACKET_CLI_REPLY, or USB text drain.
             Timer::after_millis(250).await;
@@ -1318,7 +1326,41 @@ pub async fn run<B: AppBoard, R: LoraRadio>(
             board.prepare_ota_dfu(node, &ui).await;
             board.reboot_to_ota_dfu();
         }
-        Either4::Second(cmd) => {
+        Either4::Second(Either::Second(())) => {
+            info!("Powering off...");
+            // Apply any already-acknowledged commands queued before poweroff so
+            // contacts or settings are flushed to flash rather than lost.
+            while let Ok(cmd) = USB_COMMAND_CHANNEL.try_receive() {
+                if !matches!(cmd, UsbCommand::RebootToOtaDfu) {
+                    let _ = handle_usb_command(mesh, node, &mut advert_epoch, cmd);
+                }
+            }
+            bump_app_heartbeat();
+            // Let pending CLI reply drain before shutting peripherals down.
+            Timer::after_millis(100).await;
+            bump_app_heartbeat();
+            let _ = storage::flush_pending().await;
+            bump_app_heartbeat();
+            board.set_gps_enabled(false);
+            board.set_led(false);
+            crate::radio::request_power_off();
+            board.prepare_power_off().await;
+            bump_app_heartbeat();
+            let radio_deadline = Instant::now() + crate::radio::power_off_timeout();
+            loop {
+                let remaining = radio_deadline.saturating_duration_since(Instant::now());
+                if remaining.as_ticks() == 0 {
+                    break;
+                }
+                let step = remaining.min(Duration::from_secs(2));
+                if crate::radio::wait_powered_off(step).await {
+                    break;
+                }
+                bump_app_heartbeat();
+            }
+            board.power_off();
+        }
+        Either4::Second(Either::First(cmd)) => {
             if handle_usb_command(mesh, node, &mut advert_epoch, cmd) {
                 if board.render(node, &ui, false) {
                     last_snapshot = UiSnapshot::capture(board, node, msg_epoch, advert_epoch);
