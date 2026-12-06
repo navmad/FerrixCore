@@ -144,6 +144,7 @@ Configured in `.cargo/config.toml` for `probe-rs run --chip nRF52840_xxAA`:
 | | `GPS_RX` | `P1.08` | MCU TX (Commands to GNSS, `UARTE0`) |
 | | `GPS_STANDBY` | `P1.02` | Low-power standby control |
 | | `GPS_REINIT` | `P1.05` | Reset / Reinitialization control |
+| | `GPS_SWITCH` | `P1.01` | Hardware GPS power slide switch (active high, polled) |
 | **User I/O & Telemetry** | `FK_BUTTON` | `P1.07` | Top button (Page Action, pull-up) |
 | | `TK_BUTTON` | `P1.10` | Bottom button (Next/Prev Page, pull-up) |
 | | `BUZZER` | `P0.06` | Passive buzzer (GPIO square wave) |
