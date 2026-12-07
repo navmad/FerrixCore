@@ -195,7 +195,7 @@ pub fn render_page(
         2 => page_radar(node, ui, fb),
         3 => page_radio(fb),
         4 => page_signal(ui, fb),
-        5 => page_position(node, gps_on, fb),
+        5 => page_position(gps_on, fb),
         6 => page_offgrid(fb),
         7 => page_settings(fb),
         _ => page_system(node, fb),
@@ -480,22 +480,24 @@ fn page_signal(ui: &UiState, fb: &mut Framebuffer) {
     draw(fb, line.as_str(), 1, ROWS[2], small);
 }
 
-fn page_position(node: &CompanionNode<'_>, gps_on: bool, fb: &mut Framebuffer) {
+fn page_position(gps_on: bool, fb: &mut Framebuffer) {
     let (hero, small) = (hero_style(), small_style());
+    let gps = ferrix_core::state::gps_state();
     draw(fb, "POSITION", 1, HERO_Y, hero);
     draw_right(
         fb,
-        if node.gps_fix { "3D FIX" } else { "ACQ" },
+        ferrix_core::gps::fix_status_label(&gps, gps_on, true),
         HERO_Y,
         hero,
         HERO_W,
     );
 
+    let (lat, lon) = ferrix_core::state::advert_lat_lon();
     let mut row: String<32> = String::new();
-    let _ = write!(row, "Lat {:.5}", node.latitude);
+    let _ = write!(row, "Lat {:.5}", lat);
     draw(fb, row.as_str(), 1, ROWS[0], small);
     row.clear();
-    let _ = write!(row, "Lon {:.5}", node.longitude);
+    let _ = write!(row, "Lon {:.5}", lon);
     draw(fb, row.as_str(), 1, ROWS[1], small);
     let policy = ferrix_core::state::prefs().advert_loc_policy;
     row.clear();

@@ -1015,27 +1015,22 @@ impl<'a> MeshEngine<'a> {
         InboundAction::Unhandled
     }
 
-    /// Construct and queue an advertisement packet for transmission
     /// Construct, sign, and queue an advertisement packet for transmission
     pub fn queue_advert(
         &mut self,
         timestamp: u32,
-        lat_f32: f32,
-        lon_f32: f32,
+        lat_e6: i32,
+        lon_e6: i32,
         flood: bool,
     ) -> Result<Packet, ()> {
-        // Convert f32 GPS to integer (degrees * 1,000,000)
-        let lat_int = (lat_f32 * 1_000_000.0) as i32;
-        let lon_int = (lon_f32 * 1_000_000.0) as i32;
-
         let kind = self.advert_type;
 
         let mut adv = AdvertPacket::new(
             *self.identity.pub_key(),
             timestamp,
             kind,
-            lat_int,
-            lon_int,
+            lat_e6,
+            lon_e6,
             self.identity.callsign(),
         );
 

@@ -535,7 +535,7 @@ pub use crate::companion::contacts::{
 pub(crate) use crate::companion::contacts::serialize_contact;
 
 pub use crate::state::{
-    advert_location, apply_flood_scope, apply_flood_scope_default, flood_scope_default,
+    advert_location_e6, apply_flood_scope, apply_flood_scope_default, flood_scope_default,
     flood_scope_send, prefs, update_prefs, CompanionPrefs, DEFAULT_PREFS, SCOPE,
 };
 
@@ -724,9 +724,6 @@ pub struct CompanionNode<'a> {
     pub battery_millivolts: u16,
     pub battery_percentage: u8,
     pub epoch_time: u64,
-    pub gps_fix: bool,
-    pub latitude: f32,
-    pub longitude: f32,
     pub tx_beacons: u32,
     pub rx_packets: u32,
     pub last_rssi: i16,
@@ -795,9 +792,6 @@ impl<'a> CompanionNode<'a> {
             battery_millivolts,
             battery_percentage,
             epoch_time: 0,
-            gps_fix: false,
-            latitude: 0.0,
-            longitude: 0.0,
             tx_beacons: 0,
             rx_packets: 0,
             last_rssi: 0,
@@ -866,12 +860,6 @@ impl<'a> CompanionNode<'a> {
         self.telemetry_mode_env = prefs.telemetry_mode_env;
         self.advert_loc_policy = prefs.advert_loc_policy;
         self.multi_acks = prefs.multi_acks;
-
-        let (lat_e6, lon_e6) = crate::state::advert_lat_lon_e6();
-        if lat_e6 != 0 || lon_e6 != 0 {
-            self.latitude = lat_e6 as f32 / 1_000_000.0;
-            self.longitude = lon_e6 as f32 / 1_000_000.0;
-        }
     }
 
     /// Determine the contact type from advert flags.
@@ -1108,12 +1096,7 @@ impl<'a> CompanionNode<'a> {
                     if (-90_000_000..=90_000_000).contains(&lat)
                         && (-180_000_000..=180_000_000).contains(&lon)
                     {
-                        self.latitude = lat as f32 / 1_000_000.0;
-                        self.longitude = lon as f32 / 1_000_000.0;
                         crate::state::set_advert_lat_lon_e6(lat, lon);
-                        let _ = crate::command::USB_COMMAND_CHANNEL.try_send(
-                            crate::command::UsbCommand::SetAdvertLatLon { lat, lon },
-                        );
                     } else {
                         err = Some(ERR_ILLEGAL_ARG);
                     }
@@ -2305,9 +2288,7 @@ impl<'a> CompanionNode<'a> {
                     let mut sent = false;
                     if let Some(id) = id {
                         let ts = crate::state::get_device_time();
-                        let (adv_lat, adv_lon) = advert_location(self.latitude, self.longitude);
-                        let lat = (adv_lat * 1_000_000.0) as i32;
-                        let lon = (adv_lon * 1_000_000.0) as i32;
+                        let (lat, lon) = advert_location_e6();
                         let mut adv = AdvertPacket::new(
                             *id.pub_key(),
                             ts,
@@ -3407,17 +3388,27 @@ impl<'a> CompanionNode<'a> {
         // 2. GPS location: channel 1, type 0x88 (LPP_GPS), 9 bytes:
         //    24-bit signed BE lat * 10000, lon * 10000, alt * 100.
         if (permissions & TELEM_PERM_LOCATION) != 0 {
-            let gps = crate::state::gps_state();
-            let loc = if gps.fix {
-                Some((gps.latitude, gps.longitude, gps.altitude_m))
-            } else if self.latitude != 0.0 || self.longitude != 0.0 {
-                Some((self.latitude, self.longitude, 0.0))
-            } else {
-                None
-            };
-            if let Some((lat, lon, alt)) = loc {
-                let lat_raw = round_f32_to_i32(lat * 10_000.0);
-                let lon_raw = round_f32_to_i32(lon * 10_000.0);
+            let (lat_e6, lon_e6) = crate::state::advert_lat_lon_e6();
+            if lat_e6 != 0 || lon_e6 != 0 {
+                let gps = crate::state::gps_state();
+                let alt = if gps.fix
+                    && crate::state::deg_to_e6(gps.latitude) == lat_e6
+                    && crate::state::deg_to_e6(gps.longitude) == lon_e6
+                {
+                    gps.altitude_m
+                } else {
+                    0.0
+                };
+                let lat_raw = if lat_e6 >= 0 {
+                    (lat_e6 + 50) / 100
+                } else {
+                    (lat_e6 - 50) / 100
+                };
+                let lon_raw = if lon_e6 >= 0 {
+                    (lon_e6 + 50) / 100
+                } else {
+                    (lon_e6 - 50) / 100
+                };
                 let alt_raw = round_f32_to_i32(alt * 100.0);
                 let _ = out.extend_from_slice(&[
                     TELEM_CHANNEL_SELF,
@@ -3582,12 +3573,14 @@ mod tests {
 
     #[test]
     fn self_telemetry_lpp_encodes_voltage_gps_and_temperature() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::state::clear_gps_state();
+        crate::state::set_advert_lat_lon_e6(37_774_900, -122_419_400);
         let host = TempHost {
             mv: 4_123, // rounds to 412 (4.12 V -> 0x019C)
             temp_tenths_c: Some(235), // 23.5 °C -> 0x00EB
         };
-        let mut node = CompanionNode::new(
+        let node = CompanionNode::new(
             "test",
             "test-board",
             0,
@@ -3595,8 +3588,6 @@ mod tests {
             [2u8; 64],
             &host,
         );
-        node.latitude = 37.7749;
-        node.longitude = -122.4194;
 
         let mut lpp = Vec::<u8, 64>::new();
         node.encode_self_telemetry_lpp(0xFF, &mut lpp);
@@ -3610,6 +3601,7 @@ mod tests {
         assert_eq!(decode_i24_be(&lpp[9..12]), -1_224_194);
         assert_eq!(decode_i24_be(&lpp[12..15]), 0);
         assert_eq!(&lpp[15..19], &[1, LPP_TEMPERATURE, 0x00, 0xEB]);
+        crate::state::set_advert_lat_lon_e6(0, 0);
     }
 
     use crate::state::TEST_LOCK;
@@ -3632,11 +3624,12 @@ mod tests {
     fn contact_request_permissions_and_inverse_mask() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::state::clear_gps_state();
+        crate::state::set_advert_lat_lon_e6(48_856_600, 2_352_200);
         let host = TempHost {
             mv: 3_850, // 385 -> 0x0181
             temp_tenths_c: Some(-42), // -4.2 °C -> 0xFFD6
         };
-        let mut node = CompanionNode::new(
+        let node = CompanionNode::new(
             "test",
             "test-board",
             0,
@@ -3644,8 +3637,6 @@ mod tests {
             [2u8; 64],
             &host,
         );
-        node.latitude = 48.8566;
-        node.longitude = 2.3522;
 
         let sender = [0x44u8; 32];
         crate::state::DISCOVERED_CONTACTS.lock(|c| {
@@ -3710,6 +3701,7 @@ mod tests {
 
         // Restore default prefs.
         update_prefs(|p| *p = DEFAULT_PREFS);
+        crate::state::set_advert_lat_lon_e6(0, 0);
     }
 
     #[test]
@@ -4562,6 +4554,113 @@ mod tests {
             -127_800
         );
         crate::state::set_advert_lat_lon_e6(0, 0);
+    }
+
+    #[test]
+    fn self_info_and_export_contact_reflect_live_gps_fix_and_manual_override() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::gps::reset_for_test();
+        update_prefs(|p| *p = DEFAULT_PREFS);
+        drain_usb_commands();
+
+        let id = meshcore_wire::identity::LocalIdentity::from_seed("node", &[0x55u8; 32]);
+        let mut node = CompanionNode::new(
+            "node",
+            "test-board",
+            0,
+            *id.pub_key(),
+            *id.private_key(),
+            &TestHost,
+        );
+
+        let export_lat_lon = |node: &mut CompanionNode<'_>| -> (i32, i32) {
+            let mut resp = Vec::<u8, 256>::new();
+            poll_sync(node.handle_command(&[CMD_EXPORT_CONTACT], |r| {
+                let _ = resp.extend_from_slice(r);
+            }));
+            assert_eq!(resp[0], RESP_CODE_EXPORT_CONTACT);
+            let pkt = meshcore_wire::Packet::read_from(&resp[1..]).expect("valid packet");
+            let adv = AdvertPacket::decode(&pkt.payload[..pkt.payload_len]).expect("valid advert");
+            (adv.latitude, adv.longitude)
+        };
+
+        // 1. Live GPS fix propagates to SELF_INFO, telemetry, and CMD_EXPORT_CONTACT.
+        crate::gps::on_sentence(
+            b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47",
+            10_000,
+        );
+        let self_info = node.build_self_info();
+        let lat_e6 = i32::from_le_bytes(self_info[36..40].try_into().unwrap());
+        let lon_e6 = i32::from_le_bytes(self_info[40..44].try_into().unwrap());
+        assert!((lat_e6 - 48_117_300).abs() <= 5, "got lat_e6={lat_e6}");
+        assert!((lon_e6 - 11_516_667).abs() <= 5, "got lon_e6={lon_e6}");
+
+        // advert_loc_policy == 0 hides exported advert coords, while SELF_INFO still shows live position.
+        update_prefs(|p| p.advert_loc_policy = 0);
+        assert_eq!(export_lat_lon(&mut node), (0, 0));
+        let self_info_hidden = node.build_self_info();
+        assert_eq!(
+            i32::from_le_bytes(self_info_hidden[36..40].try_into().unwrap()),
+            lat_e6
+        );
+
+        // advert_loc_policy == 1 includes the live GPS fix in exported adverts.
+        update_prefs(|p| p.advert_loc_policy = 1);
+        assert_eq!(export_lat_lon(&mut node), (lat_e6, lon_e6));
+
+        // Self-telemetry encodes the same position plus GPS altitude.
+        let mut lpp = Vec::<u8, 64>::new();
+        node.encode_self_telemetry_lpp(TELEM_PERM_BASE | TELEM_PERM_LOCATION, &mut lpp);
+        assert_eq!(lpp[5], LPP_GPS);
+        assert_eq!(decode_i24_be(&lpp[6..9]), 481_173);
+        assert_eq!(decode_i24_be(&lpp[9..12]), 115_167);
+        assert_eq!(decode_i24_be(&lpp[12..15]), 54_540);
+
+        // 2. Manual override when GPS has no live fix is preserved even if a void sentence arrives.
+        let mut manual = Vec::<u8, 16>::new();
+        let _ = manual.push(CMD_SET_ADVERT_LATLON);
+        let _ = manual.extend_from_slice(&37_774_900i32.to_le_bytes());
+        let _ = manual.extend_from_slice(&(-122_419_400i32).to_le_bytes());
+        let mut resp = Vec::<u8, 16>::new();
+        poll_sync(node.handle_command(&manual, |r| {
+            let _ = resp.extend_from_slice(r);
+        }));
+        assert_eq!(resp.as_slice(), &[RESP_CODE_OK]);
+        crate::gps::on_sentence(b"$GPRMC,123520,V,,,,,,,230394,,,N*53", 11_000);
+        let after_void = node.build_self_info();
+        assert_eq!(
+            i32::from_le_bytes(after_void[36..40].try_into().unwrap()),
+            37_774_900
+        );
+        assert_eq!(
+            i32::from_le_bytes(after_void[40..44].try_into().unwrap()),
+            -122_419_400
+        );
+        // Self-telemetry must not attach the cached Munich GPS altitude to manual SF coords.
+        lpp.clear();
+        node.encode_self_telemetry_lpp(TELEM_PERM_BASE | TELEM_PERM_LOCATION, &mut lpp);
+        assert_eq!(lpp[5], LPP_GPS);
+        assert_eq!(decode_i24_be(&lpp[6..9]), 377_749);
+        assert_eq!(decode_i24_be(&lpp[9..12]), -1_224_194);
+        assert_eq!(decode_i24_be(&lpp[12..15]), 0);
+
+        // 3. A subsequent live GPS fix overwrites the manual override.
+        crate::gps::on_sentence(
+            b"$GPGGA,123521,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*4C",
+            12_000,
+        );
+        let after_live = node.build_self_info();
+        assert_eq!(
+            i32::from_le_bytes(after_live[36..40].try_into().unwrap()),
+            lat_e6
+        );
+        assert_eq!(
+            i32::from_le_bytes(after_live[40..44].try_into().unwrap()),
+            lon_e6
+        );
+
+        update_prefs(|p| *p = DEFAULT_PREFS);
+        crate::gps::reset_for_test();
     }
 
     #[test]

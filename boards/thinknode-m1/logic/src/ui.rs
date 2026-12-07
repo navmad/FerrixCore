@@ -66,7 +66,7 @@ pub fn render_page(
         2 => page_radar(node, ui, fb, small, title),
         3 => page_radio(fb, small, title),
         4 => page_signal(ui, node, fb, small, title),
-        5 => page_position(node, gps_on, fb, small, title),
+        5 => page_position(gps_on, fb, small, title),
         6 => page_offgrid(fb, small, title),
         7 => page_settings(fb, small, title),
         _ => page_system(node, fb, small, title),
@@ -441,21 +441,22 @@ fn page_signal(
 }
 
 fn page_position(
-    node: &CompanionNode<'_>,
     gps_on: bool,
     fb: &mut EpdFrameBuffer,
     small: SmallStyle,
     title: TitleStyle,
 ) {
+    let gps = ferrix_core::state::gps_state();
     draw_text(fb, "POSITION", 2, 50, title);
-    let fix = if node.gps_fix { "3D FIX" } else { "ACQUIRING" };
+    let fix = ferrix_core::gps::fix_status_label(&gps, gps_on, false);
     draw_right(fb, fix, 50, small);
 
+    let (lat, lon) = ferrix_core::state::advert_lat_lon();
     let mut row: String<40> = String::new();
-    let _ = write!(row, "Lat {:.5}", node.latitude);
+    let _ = write!(row, "Lat {:.5}", lat);
     draw_text(fb, row.as_str(), 2, 72, small);
     row.clear();
-    let _ = write!(row, "Lon {:.5}", node.longitude);
+    let _ = write!(row, "Lon {:.5}", lon);
     draw_text(fb, row.as_str(), 2, 86, small);
 
     let power = if gps_on { "ON" } else { "OFF" };
@@ -466,7 +467,21 @@ fn page_position(
     row.clear();
     let _ = write!(row, "advert LOC {}", if policy != 0 { "ON" } else { "OFF" });
     draw_text(fb, row.as_str(), 2, 120, small);
-    draw_text(fb, "sats --   age --", 2, 136, small);
+
+    row.clear();
+    if gps.satellites > 0 {
+        let _ = write!(row, "sats {}   age ", gps.satellites);
+    } else {
+        let _ = row.push_str("sats --   age ");
+    }
+    if gps.fix && gps.fix_at_ms > 0 {
+        let now_ms = embassy_time::Instant::now().as_millis();
+        let age_secs = (now_ms.saturating_sub(gps.fix_at_ms) / 1_000) as u32;
+        ferrix_core::gps::format_duration(age_secs, &mut row);
+    } else {
+        let _ = row.push_str("--");
+    }
+    draw_text(fb, row.as_str(), 2, 136, small);
 
     // Satellite glyph.
     let stroke = PrimitiveStyle::with_stroke(BinaryColor::On, 1);

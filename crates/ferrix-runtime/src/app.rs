@@ -269,19 +269,9 @@ fn send_advert<B: AppBoard>(
     flood: bool,
 ) {
     node.tx_beacons = node.tx_beacons.saturating_add(1);
-    let (lat, lon) = protocol::advert_location(node.latitude, node.longitude);
-    let _ = mesh.queue_advert(node.epoch_time as u32, lat, lon, flood);
+    let (lat_e6, lon_e6) = advert_location_e6();
+    let _ = mesh.queue_advert(node.epoch_time as u32, lat_e6, lon_e6, flood);
     board.advert_feedback();
-}
-
-/// Run the application loop until the executor stops.
-fn sync_gps(node: &mut CompanionNode<'_>) {
-    let gps = gps_state();
-    node.gps_fix = gps.fix;
-    if gps.fix && advert_lat_lon_e6() == (0, 0) {
-        node.latitude = gps.latitude;
-        node.longitude = gps.longitude;
-    }
 }
 
 /// Minimum interval between automatic EPD refreshes for continuous telemetry
@@ -316,6 +306,9 @@ struct UiSnapshot {
     tx_beacons: u32,
     gps_enabled: bool,
     gps_fix: bool,
+    gps_live: bool,
+    gps_fix_mode: u8,
+    gps_sats: u8,
     gps_lat_e4: i32,
     gps_lon_e4: i32,
     advert_loc_policy: u8,
@@ -360,6 +353,9 @@ impl UiSnapshot {
             (tel.rx_packets, tel.tx_beacons.max(node.tx_beacons))
         });
 
+        let (lat_e6, lon_e6) = advert_lat_lon_e6();
+        let gps = gps_state();
+
         Self {
             page: node.current_page,
             battery_pct: node.battery_percentage,
@@ -382,9 +378,12 @@ impl UiSnapshot {
             rx_packets,
             tx_beacons,
             gps_enabled: board.gps_enabled(),
-            gps_fix: node.gps_fix,
-            gps_lat_e4: (node.latitude * 10_000.0) as i32,
-            gps_lon_e4: (node.longitude * 10_000.0) as i32,
+            gps_fix: gps.fix,
+            gps_live: gps.live,
+            gps_fix_mode: gps.fix_mode,
+            gps_sats: gps.satellites,
+            gps_lat_e4: lat_e6 / 100,
+            gps_lon_e4: lon_e6 / 100,
             advert_loc_policy: prefs().advert_loc_policy,
             leds_disabled: leds_disabled(),
             buzzer_enabled: buzzer_enabled(),
@@ -422,10 +421,12 @@ impl UiSnapshot {
                     || self.radio_rx_duty != prev.radio_rx_duty
                     || self.radio_af_tenths != prev.radio_af_tenths
             }
-            // Page 5: POSITION (power/fix/policy transitions stay immediate; lat/lon drift is rate-limited)
+            // Page 5: POSITION (power/fix/mode/policy transitions stay immediate; sats/lat/lon drift is rate-limited)
             5 => {
                 self.gps_enabled != prev.gps_enabled
                     || self.gps_fix != prev.gps_fix
+                    || self.gps_live != prev.gps_live
+                    || self.gps_fix_mode != prev.gps_fix_mode
                     || self.advert_loc_policy != prev.advert_loc_policy
             }
             // Page 6: OFF-GRID
@@ -444,8 +445,12 @@ impl UiSnapshot {
             2 => self.advert_epoch != prev.advert_epoch,
             // Page 4: SIGNAL
             4 => self.rx_packets != prev.rx_packets || self.tx_beacons != prev.tx_beacons,
-            // Page 5: POSITION coordinate drift
-            5 => self.gps_lat_e4 != prev.gps_lat_e4 || self.gps_lon_e4 != prev.gps_lon_e4,
+            // Page 5: POSITION coordinate and satellite drift
+            5 => {
+                self.gps_lat_e4 != prev.gps_lat_e4
+                    || self.gps_lon_e4 != prev.gps_lon_e4
+                    || self.gps_sats != prev.gps_sats
+            }
             _ => false,
         }
     }
@@ -990,13 +995,8 @@ fn handle_usb_command(
             info!("Queuing MeshCore Advert (flood: {})", flood);
             node.tx_beacons = node.tx_beacons.saturating_add(1);
             let time = get_device_time();
-            let (lat, lon) = protocol::advert_location(node.latitude, node.longitude);
-            let _ = mesh.queue_advert(time, lat, lon, flood);
-        }
-        UsbCommand::SetAdvertLatLon { lat, lon } => {
-            set_advert_lat_lon_e6(lat, lon);
-            node.latitude = lat as f32 / 1_000_000.0;
-            node.longitude = lon as f32 / 1_000_000.0;
+            let (lat_e6, lon_e6) = advert_location_e6();
+            let _ = mesh.queue_advert(time, lat_e6, lon_e6, flood);
         }
         UsbCommand::SetAutoAddConfig { config, max_hops } => {
             node.autoadd_config = config;
@@ -1256,7 +1256,6 @@ pub async fn run<B: AppBoard, R: LoraRadio>(
     lora: &mut R,
 ) -> ! {
     let mut rx_buf = [0u8; 256];
-    sync_gps(node);
     let mut next_tick = Instant::now() + Duration::from_secs(2);
     let mut led_off_at: Option<Instant> = None;
     let mut render_retry_at: Option<Instant> = None;
@@ -1624,7 +1623,6 @@ pub async fn run<B: AppBoard, R: LoraRadio>(
                 next_tick = now + Duration::from_secs(2);
                 tick = tick.wrapping_add(1);
                 protocol::keepalive_tick();
-                sync_gps(node);
 
                 // Sample the battery every 10 s (5 ticks) before checking for UI
                 // updates so sustained changes are reflected when interval == 0.
@@ -1706,6 +1704,9 @@ mod tests {
             tx_beacons: 0,
             gps_enabled: false,
             gps_fix: false,
+            gps_live: false,
+            gps_fix_mode: 0,
+            gps_sats: 0,
             gps_lat_e4: 0,
             gps_lon_e4: 0,
             advert_loc_policy: 0,
@@ -1775,9 +1776,21 @@ mod tests {
         assert!(!pos_drift.differs_on_visible_page(&pos, false));
         assert!(pos_drift.differs_on_visible_page(&pos, true));
 
-        // GPS fix transition stays immediate even before cooldown elapses.
+        // Satellite count change on POSITION waits for cooldown.
+        let mut pos_sats = pos;
+        pos_sats.gps_sats = 7;
+        assert!(!pos_sats.differs_on_visible_page(&pos, false));
+        assert!(pos_sats.differs_on_visible_page(&pos, true));
+
+        // GPS fix, live/cached, and fix-mode transitions stay immediate before cooldown.
         let mut pos_fix = pos_drift;
         pos_fix.gps_fix = true;
         assert!(pos_fix.differs_on_visible_page(&pos, false));
+        let mut pos_live = pos_fix;
+        pos_live.gps_live = true;
+        assert!(pos_live.differs_on_visible_page(&pos_fix, false));
+        let mut pos_mode = pos_live;
+        pos_mode.gps_fix_mode = 3;
+        assert!(pos_mode.differs_on_visible_page(&pos_live, false));
     }
 }

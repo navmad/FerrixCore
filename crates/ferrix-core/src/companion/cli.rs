@@ -1643,30 +1643,24 @@ fn dispatch_sync_cli(
             }
         }
         "get lat" => {
-            let _ = write!(out, "  -> > {:.6}\r\n", node.latitude);
+            let (lat, _) = crate::state::advert_lat_lon();
+            let _ = write!(out, "  -> > {:.6}\r\n", lat);
         }
         s if s.starts_with("set lat ") => {
             if let Some(lat) = parse_signed_coord(&s[8..], 90.0) {
-                node.latitude = lat;
-                let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetAdvertLatLon {
-                    lat: (lat * 1_000_000.0) as i32,
-                    lon: (node.longitude * 1_000_000.0) as i32,
-                });
+                crate::state::set_advert_lat_e6(crate::state::deg_to_e6(lat));
                 let _ = out.push_str("  -> OK\r\n");
             } else {
                 let _ = out.push_str("  -> Error: lat must be between -90 and 90\r\n");
             }
         }
         "get lon" => {
-            let _ = write!(out, "  -> > {:.6}\r\n", node.longitude);
+            let (_, lon) = crate::state::advert_lat_lon();
+            let _ = write!(out, "  -> > {:.6}\r\n", lon);
         }
         s if s.starts_with("set lon ") => {
             if let Some(lon) = parse_signed_coord(&s[8..], 180.0) {
-                node.longitude = lon;
-                let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetAdvertLatLon {
-                    lat: (node.latitude * 1_000_000.0) as i32,
-                    lon: (lon * 1_000_000.0) as i32,
-                });
+                crate::state::set_advert_lon_e6(crate::state::deg_to_e6(lon));
                 let _ = out.push_str("  -> OK\r\n");
             } else {
                 let _ = out.push_str("  -> Error: lon must be between -180 and 180\r\n");
@@ -2684,6 +2678,13 @@ mod tests {
 
         let stats = run("stats-gps");
         assert!(stats.starts_with("XX|{\"power\":true,"), "got: {stats}");
+
+        // `get lat`/`get lon` reflect the live GPS fix, and `set lat`/`set lon` update shared state.
+        assert_eq!(run("get lat"), "XX|> 48.117298");
+        assert_eq!(run("get lon"), "XX|> 11.516666");
+        assert_eq!(run("set lat 37.7749"), "XX|OK");
+        assert_eq!(run("set lon -122.4194"), "XX|OK");
+        assert_eq!(crate::state::advert_lat_lon_e6(), (37_774_900, -122_419_400));
 
         crate::gps::reset_for_test();
     }

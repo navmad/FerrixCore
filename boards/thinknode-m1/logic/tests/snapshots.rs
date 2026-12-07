@@ -113,6 +113,8 @@ fn reset_state() {
     state::set_buzzer_enabled(true);
     state::set_tz_offset_hours(0.0);
     state::update_prefs(|p| *p = state::DEFAULT_PREFS);
+    state::clear_gps_state();
+    state::set_advert_lat_lon_e6(0, 0);
     state::RADIO_TELEMETRY.lock(|t| {
         let mut t = t.borrow_mut();
         t.rx_packets = 0;
@@ -231,9 +233,15 @@ fn seed_full() -> (CompanionNode<'static>, UiState) {
     n.epoch_time = EPOCH;
     n.battery_percentage = 50;
     n.battery_millivolts = 3_870;
-    n.gps_fix = true;
-    n.latitude = 47.60621;
-    n.longitude = -122.33207;
+    state::update_gps_state(state::GpsState {
+        fix: true,
+        live: true,
+        fix_mode: 3,
+        satellites: 8,
+        fix_at_ms: (3 * 3_600 + 25 * 60 - 12) * 1_000,
+        ..Default::default()
+    });
+    state::set_advert_lat_lon_e6(47_606_210, -122_332_070);
     n.current_page = 0;
 
     let mut ui = UiState::default();
@@ -593,8 +601,7 @@ fn worst_case_state_renders_every_page_without_panicking() {
     n.epoch_time = u64::MAX;
     n.battery_percentage = 255;
     n.battery_millivolts = u16::MAX;
-    n.latitude = -89.999999;
-    n.longitude = 179.999999;
+    state::set_advert_lat_lon_e6(-89_999_999, 179_999_999);
     ui.inbox_cursor = usize::MAX;
     for i in 0..100 {
         ui.signal.push(-150 + i, -20 + (i % 40) as i8);

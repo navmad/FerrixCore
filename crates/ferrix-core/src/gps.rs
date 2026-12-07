@@ -435,6 +435,10 @@ impl GpsController {
     /// Process one complete NMEA sentence (without trailing CR/LF).
     /// Returns `Some(GpsState)` when the published `GPS_STATE` should be updated.
     pub fn on_sentence(&mut self, line: &[u8], now_ms: u64) -> Option<GpsState> {
+        self.on_sentence_with_live(line, now_ms).map(|(st, _)| st)
+    }
+
+    fn on_sentence_with_live(&mut self, line: &[u8], now_ms: u64) -> Option<(GpsState, bool)> {
         if line.is_empty() {
             return None;
         }
@@ -559,19 +563,24 @@ impl GpsController {
                 && self.time_sync_settled()
                 && (self.live_sats >= MIN_SATS_FOR_FIX
                     || now_ms.saturating_sub(self.first_fix_in_window_ms) >= FIX_SETTLE_MS);
-            let state = self.published_state(now_ms);
+            let mut state = self.published_state(now_ms);
             if finish_periodic {
                 self.finish_periodic_acquisition(now_ms);
+                state.live = false;
             }
-            return Some(state);
+            return Some((state, true));
         }
 
-        Some(self.published_state(now_ms))
+        Some((
+            self.published_state(now_ms),
+            self.live_valid && !self.last_fix.valid,
+        ))
     }
 
     fn published_state(&self, now_ms: u64) -> GpsState {
         let mut st = gps_state();
         st.fix = self.has_valid_fix();
+        st.live = self.live_valid;
         st.hdop = self.live_hdop;
         st.speed_knots = self.live_speed_knots;
         st.course_deg = self.live_course_deg;
@@ -580,6 +589,8 @@ impl GpsController {
             st.longitude = self.last_fix.longitude;
             st.altitude_m = self.last_fix.altitude_m;
             st.satellites = self.last_fix.satellites;
+            st.fix_mode = self.last_fix.fix_mode;
+            st.fix_at_ms = self.last_fix.acquired_at_ms.max(1);
         } else {
             st.satellites = self.live_sats;
             if self.live_has_alt {
@@ -588,6 +599,11 @@ impl GpsController {
             if self.live_valid {
                 st.latitude = self.live_lat;
                 st.longitude = self.live_lon;
+                st.fix_mode = self.current_fix_mode(now_ms);
+                st.fix_at_ms = now_ms.max(1);
+            } else {
+                st.fix_mode = 0;
+                st.fix_at_ms = 0;
             }
         }
         st.last_update_ms = now_ms;
@@ -848,6 +864,18 @@ pub fn saved_gps_enabled() -> bool {
     CONTROLLER.lock(|c| c.borrow().saved_gps_on)
 }
 
+fn clear_live_gps_state(has_valid_fix: bool) {
+    let mut st = gps_state();
+    st.fix = has_valid_fix;
+    st.live = false;
+    if !has_valid_fix {
+        st.satellites = 0;
+        st.fix_mode = 0;
+        st.fix_at_ms = 0;
+    }
+    update_gps_state(st);
+}
+
 pub fn set_gps_enabled(enabled: bool) {
     let now = now_ms();
     let has_valid_fix = CONTROLLER.lock(|c| {
@@ -857,9 +885,7 @@ pub fn set_gps_enabled(enabled: bool) {
         g.has_valid_fix()
     });
     if !enabled {
-        let mut st = gps_state();
-        st.fix = has_valid_fix;
-        update_gps_state(st);
+        clear_live_gps_state(has_valid_fix);
     }
     GPS_WAKE.signal(());
 }
@@ -949,9 +975,7 @@ pub fn on_hw_state(active: bool) {
         g.has_valid_fix()
     });
     if !active {
-        let mut st = gps_state();
-        st.fix = has_valid_fix;
-        update_gps_state(st);
+        clear_live_gps_state(has_valid_fix);
     }
 }
 
@@ -962,21 +986,36 @@ pub fn on_uart_bytes(count: u32, now_ms: u64) {
     }
 }
 
+fn publish_sentence_result(st: GpsState, live_fix: bool) {
+    update_gps_state(st);
+    if live_fix
+        && st.fix
+        && st.latitude.is_finite()
+        && st.longitude.is_finite()
+        && (st.latitude != 0.0 || st.longitude != 0.0)
+    {
+        crate::state::set_advert_lat_lon_e6(
+            crate::state::deg_to_e6(st.latitude),
+            crate::state::deg_to_e6(st.longitude),
+        );
+    }
+}
+
 /// Process one complete NMEA sentence with an explicit timestamp.
 pub fn on_sentence(line: &[u8], now_ms: u64) {
     GPS_SENTENCES.fetch_add(1, Ordering::Relaxed);
-    let updated = CONTROLLER.lock(|c| c.borrow_mut().on_sentence(line, now_ms));
-    if let Some(st) = updated {
-        update_gps_state(st);
+    let updated = CONTROLLER.lock(|c| c.borrow_mut().on_sentence_with_live(line, now_ms));
+    if let Some((st, live_fix)) = updated {
+        publish_sentence_result(st, live_fix);
     }
 }
 
 /// Parse one NMEA sentence and update the shared GPS state.
 pub fn parse_line(line: &[u8]) {
     let now = now_ms();
-    let updated = CONTROLLER.lock(|c| c.borrow_mut().on_sentence(line, now));
-    if let Some(st) = updated {
-        update_gps_state(st);
+    let updated = CONTROLLER.lock(|c| c.borrow_mut().on_sentence_with_live(line, now));
+    if let Some((st, live_fix)) = updated {
+        publish_sentence_result(st, live_fix);
     }
 }
 
@@ -1020,6 +1059,7 @@ pub(crate) fn reset_for_test() {
         GPS_POWERED_OFF.reset();
     });
     crate::state::clear_gps_state();
+    crate::state::set_advert_lat_lon_e6(0, 0);
 }
 
 /// Format a duration in seconds as a single rounded-down unit (`45s`, `12m`, `3h`).
@@ -1030,6 +1070,27 @@ pub fn format_duration(secs: u32, out: &mut impl Write) {
         let _ = write!(out, "{}m", secs / 60);
     } else {
         let _ = write!(out, "{}h", secs / 3_600);
+    }
+}
+
+/// Short human-readable GPS fix status label for on-device Position screens.
+///
+/// Uses `"ACQ"` when `compact` is true (narrow OLEDs) and `"ACQUIRING"` otherwise.
+pub fn fix_status_label(gps: &GpsState, gps_on: bool, compact: bool) -> &'static str {
+    if !gps.fix {
+        if gps_on {
+            if compact { "ACQ" } else { "ACQUIRING" }
+        } else {
+            "OFF"
+        }
+    } else if !gps.live || !gps_on {
+        "CACHED"
+    } else {
+        match gps.fix_mode {
+            3 => "3D FIX",
+            2 => "2D FIX",
+            _ => "FIX",
+        }
     }
 }
 
@@ -1582,5 +1643,106 @@ mod tests {
         p.set_gps_period(300, 130_000);
         assert!(p.want_hw_on());
         assert_eq!(p.acquisition_started_ms, 130_000);
+    }
+
+    #[test]
+    fn periodic_fix_completion_updates_shared_node_position() {
+        let _guard = crate::state::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        CONTROLLER.lock(|c| c.borrow_mut().time_sync_needed = false);
+        set_gps_period_secs(300);
+        set_gps_enabled(true);
+        on_hw_state(true);
+        crate::state::set_advert_lat_lon_e6(37_774_900, -122_419_400);
+
+        // Complete a periodic acquisition on a single coherent GGA sentence (triggers
+        // finish_periodic_acquisition, which clears live_valid before returning).
+        let gga = nmea("GNGGA,120005,4807.038,N,01131.000,E,1,08,0.9,500.0,M,0.0,M,,");
+        on_sentence(gga.as_bytes(), 5_000);
+
+        assert!(!want_hw_on(), "periodic acquisition must have completed");
+        assert!(
+            !gps_state().live,
+            "completed periodic fix must report live=false (CACHED)"
+        );
+        let (lat_e6, lon_e6) = crate::state::advert_lat_lon_e6();
+        assert!((lat_e6 - 48_117_300).abs() <= 5, "got lat_e6={lat_e6}");
+        assert!((lon_e6 - 11_516_667).abs() <= 5, "got lon_e6={lon_e6}");
+
+        // While sleeping (live_sats cleared, last_fix cached), user sets manual coords.
+        // On wake, RMC arrives before GGA (live_valid=true, live_sats=0 -> save_fix=false):
+        // must NOT overwrite manual coords with stale last_fix.
+        on_hw_state(false);
+        crate::state::set_advert_lat_lon_e6(37_774_900, -122_419_400);
+        on_hw_state(true);
+        let rmc = nmea("GNRMC,120500,A,4900.000,N,01200.000,E,0.0,0.0,230394,,,A");
+        on_sentence(rmc.as_bytes(), 305_000);
+        assert_eq!(crate::state::advert_lat_lon_e6(), (37_774_900, -122_419_400));
+
+        // Once GGA arrives with satellites, the new coherent fix updates shared position.
+        let gga2 = nmea("GNGGA,120501,4900.000,N,01200.000,E,1,08,0.9,500.0,M,0.0,M,,");
+        on_sentence(gga2.as_bytes(), 306_000);
+        let (lat2, lon2) = crate::state::advert_lat_lon_e6();
+        assert!((lat2 - 49_000_000).abs() <= 5, "got lat2={lat2}");
+        assert!((lon2 - 12_000_000).abs() <= 5, "got lon2={lon2}");
+
+        reset_for_test();
+    }
+
+    #[test]
+    fn fix_status_label_and_gps_state_fields_track_live_mode_and_cached_state() {
+        let _guard = crate::state::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+
+        let empty = gps_state();
+        assert_eq!(fix_status_label(&empty, false, false), "OFF");
+        assert_eq!(fix_status_label(&empty, false, true), "OFF");
+        assert_eq!(fix_status_label(&empty, true, false), "ACQUIRING");
+        assert_eq!(fix_status_label(&empty, true, true), "ACQ");
+
+        // Live fix without GSA mode reports generic "FIX".
+        set_gps_enabled(true);
+        on_hw_state(true);
+        let gga = nmea("GNGGA,120005,4807.038,N,01131.000,E,1,08,0.9,500.0,M,0.0,M,,");
+        on_sentence(gga.as_bytes(), 5_000);
+        let st = gps_state();
+        assert!(st.fix && st.live);
+        assert_eq!(st.fix_mode, 0);
+        assert_eq!(st.fix_at_ms, 5_000);
+        assert_eq!(fix_status_label(&st, true, false), "FIX");
+
+        // 3D GSA + GGA reports "3D FIX".
+        let gsa3 = nmea("GNGSA,A,3,01,02,03,04,05,,,,,,,,1.5,1.0,1.1");
+        on_sentence(gsa3.as_bytes(), 6_000);
+        on_sentence(gga.as_bytes(), 6_000);
+        let st3 = gps_state();
+        assert_eq!(st3.fix_mode, 3);
+        assert_eq!(fix_status_label(&st3, true, false), "3D FIX");
+
+        // Turning GPS off preserves cached fix with live=false ("CACHED").
+        set_gps_enabled(false);
+        let cached = gps_state();
+        assert!(cached.fix && !cached.live);
+        assert_eq!(cached.fix_at_ms, 6_000);
+        assert_eq!(fix_status_label(&cached, false, false), "CACHED");
+
+        // 2D fix label check.
+        let mut st2 = st3;
+        st2.fix_mode = 2;
+        assert_eq!(fix_status_label(&st2, true, true), "2D FIX");
+
+        // Turning GPS off after a no-fix sentence with satellites must clear stale satellites.
+        reset_for_test();
+        set_gps_enabled(true);
+        on_hw_state(true);
+        let no_fix = nmea("GNGGA,120005,,,,,0,04,9.9,0.0,M,0.0,M,,");
+        on_sentence(no_fix.as_bytes(), 2_000);
+        assert!(!gps_state().fix);
+        assert_eq!(gps_state().satellites, 4);
+        set_gps_enabled(false);
+        assert_eq!(gps_state().satellites, 0);
+        assert_eq!(fix_status_label(&gps_state(), false, false), "OFF");
+
+        reset_for_test();
     }
 }
