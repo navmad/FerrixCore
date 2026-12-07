@@ -1,10 +1,10 @@
 # FerrixCore
 
-**Drop-in Rust firmware for MeshCore v1.18 companion nodes** — with a crisp on-device dashboard, hardened SX1262 radio handling, and static zero-heap reliability on [Embassy](https://embassy.dev/).
+**Drop-in Rust firmware for MeshCore v1.19 companion nodes** — with a crisp on-device dashboard, hardened SX1262 radio handling, and static zero-heap reliability on [Embassy](https://embassy.dev/).
 
 [![Latest Release](https://img.shields.io/github/v/release/navmad/FerrixCore?display_name=tag&label=release&color=2ea44f)](https://github.com/navmad/FerrixCore/releases/latest)
 [![CI](https://github.com/navmad/FerrixCore/actions/workflows/conformance.yml/badge.svg)](https://github.com/navmad/FerrixCore/actions/workflows/conformance.yml)
-![MeshCore v1.18](https://img.shields.io/badge/MeshCore-v1.18%20compatible-1f6feb)
+![MeshCore v1.19](https://img.shields.io/badge/MeshCore-v1.19%20compatible-1f6feb)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [Quick Flash](#quick-flash) · [On-Device Dashboard](#on-device-dashboard) · [Why Ferrix?](#why-flash-ferrix) · [Full Feature & CLI Guide](FEATURES.md) · [Build from Source](#development)
@@ -29,11 +29,11 @@ Built-in views across both boards: **Mesh Status**, **Inbox**, **Node Radar**, *
 
 ## Why Flash Ferrix?
 
-Works out of the box with existing **MeshCore v1.18 companion apps** (iOS, Android, Web, and CLI) over BLE and USB — while adding RF, power, and reliability upgrades under the hood:
+Works out of the box with existing **MeshCore v1.19 companion apps** (iOS, Android, Web, and CLI) over BLE and USB — while adding RF, power, and reliability upgrades under the hood:
 
 | Feature | What it means in practice |
 | :--- | :--- |
-| **Drop-in Companion Compatibility** | Reports standard `MeshCore` USB/protocol identifiers and `<version>-ferrix` (e.g. `1.18.5-ferrix`) so your existing MeshCore v1.18 apps connect without changes. |
+| **Drop-in Companion Compatibility** | Reports standard `MeshCore` USB/protocol identifiers and `<version>-ferrix` (e.g. `1.19.0-ferrix`) so your existing MeshCore v1.19 apps connect without changes. |
 | **Rich On-Device UI** | Read inbox messages, view neighbor radar and RSSI/SNR history, adjust TX power / RX duty / GPS / path hash, and start BLE OTA right from the board controls. |
 | **Auto Stuck-AGC Recovery** | Detects a deaf/locked SX1262 receiver and automatically recalibrates and re-arms RX without rebooting — plus live 5 s RF noise-floor sampling. |
 | **3-Lane TX Scheduler + Hardware CAD** | Separates **Control** (DMs/ACKs), **Flood**, and **Background** (adverts) with a protected 25% control reserve, 4-symbol starvation-gated LBT/CAD, and over-the-air duplicate cancellation. |

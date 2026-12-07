@@ -78,8 +78,7 @@ static CDC_STATE: StaticCell<State> = StaticCell::new();
 
 /// Reboot into the Adafruit DFU bootloader.
 fn reboot_to_bootloader() -> ! {
-    let sd_active = ferrix_core::state::BLE_STATUS.load(Ordering::Relaxed) >= 3;
-    crate::reset::reboot_to_bootloader(sd_active)
+    crate::reset::reboot_to_bootloader()
 }
 
 async fn write_all(sender: &mut Sender<'static, UsbDriver>, mut data: &[u8]) -> Result<(), ()> {

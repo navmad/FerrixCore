@@ -154,6 +154,7 @@ pub fn init(p: embassy_nrf::Peripherals) -> Pins {
         tx: p.P0_27.degrade(),
         standby: Output::new(p.P1_09, Level::Low, OutputDrive::Standard),
         reset: NoPin,
+        hw_switch: None,
         timer1: p.TIMER1,
         ppi_ch0: p.PPI_CH0,
         ppi_ch1: p.PPI_CH1,

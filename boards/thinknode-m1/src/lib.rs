@@ -455,6 +455,7 @@ impl CompanionBoard for ThinkNodeBoard {
             telemetry.blue_led,
             self.app_fb.take(),
             self.backlight.take(),
+            self._power_en.take(),
             self.battery_adc.take().expect("battery ADC already taken"),
         )
     }

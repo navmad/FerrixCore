@@ -30,6 +30,10 @@ pub struct LoraConfig {
     pub preamble_length: u16,
     /// Listen in duty-cycle/sniff mode instead of continuous RX.
     pub rx_duty_cycle: bool,
+    /// Enable SX126x RX boosted gain (`0x96`) vs power-saving gain (`0x94`).
+    pub rx_boost: bool,
+    /// Run hardware CAD before transmitting.
+    pub cad_enabled: bool,
 }
 
 impl Default for LoraConfig {
@@ -42,6 +46,8 @@ impl Default for LoraConfig {
             coding_rate: 5,
             preamble_length: 32,
             rx_duty_cycle: false,
+            rx_boost: true,
+            cad_enabled: true,
         }
     }
 }
@@ -120,11 +126,20 @@ pub trait RadioDevice {
         None
     }
 
+    /// Take a single instantaneous RSSI reading in dBm for pre-TX interference
+    /// detection, returning `None` if the radio is not actively listening.
+    async fn read_rssi_inst_dbm(&mut self) -> Option<i16> {
+        None
+    }
+
     /// Perform a Warm Sleep + recalibration AGC recovery and re-enter RX.
     /// Returns `true` when recovery succeeded and RX is re-armed.
     async fn reset_agc(&mut self) -> bool {
         false
     }
+
+    /// Put the radio into cold sleep before System OFF.
+    async fn sleep(&mut self) {}
 }
 
 /// Generic channel-driven LoRa radio interface used by the mesh engine.

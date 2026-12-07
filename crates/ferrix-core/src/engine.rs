@@ -100,7 +100,7 @@ pub const SERVER_RESPONSE_DELAY_MS: u64 = 300;
 
 struct PendingForward {
     hash: [u8; 8],
-    queued_at_ms: u64,
+    expires_at_ms: u64,
 }
 
 /// Monotonic milliseconds for transmit eligibility.
@@ -306,27 +306,60 @@ impl<'a> MeshEngine<'a> {
         }
     }
 
-    /// Queue a flood packet for forwarding.
-    fn queue_forward(&mut self, pkt: Packet) {
+    /// Estimate wire airtime of `pkt` under the active `RADIO_SETTINGS`.
+    fn estimate_pkt_airtime(&self, pkt: &Packet) -> (u8, u32, f32, f32) {
+        let (sf, bw_khz, cr, rx_delay_base, direct_tx_delay_factor) =
+            crate::state::RADIO_SETTINGS.lock(|r| {
+                let s = r.borrow();
+                (
+                    s.sf,
+                    s.bw_khz,
+                    s.cr,
+                    s.rx_delay_base,
+                    s.direct_tx_delay_factor,
+                )
+            });
+        let wire_len = 2 + pkt.path_byte_len() + pkt.payload_len;
+        let airtime = crate::airtime::estimate_airtime_ms(
+            wire_len,
+            sf,
+            bw_khz,
+            cr,
+            crate::scheduler::preamble_for(sf),
+        );
+        (sf, airtime, rx_delay_base, direct_tx_delay_factor)
+    }
+
+    /// Queue a flood packet for forwarding, anchoring its TDMA slot after any
+    /// SNR-scored `rxdelay` when `rx_delay_base > 0`.
+    fn queue_forward(&mut self, pkt: Packet, snr: i8) {
         let now = now_ms();
         let hash = pkt.calculate_packet_hash();
+        let (sf, airtime, rx_delay_base, _) = self.estimate_pkt_airtime(&pkt);
+        let delay = crate::scheduler::rx_delay_ms(rx_delay_base, snr, sf, airtime);
+        let due_at_ms = now.saturating_add(delay);
         if self.pending_forwards.is_full() {
             self.pending_forwards.remove(0);
         }
         let _ = self.pending_forwards.push(PendingForward {
             hash,
-            queued_at_ms: now,
+            expires_at_ms: due_at_ms.saturating_add(8_000),
         });
-        let r = self.tx_queue.push_flood(pkt, now);
+        let r = self
+            .tx_queue
+            .push_at(pkt, now, due_at_ms, TxLane::Flood);
         self.note_push(TxLane::Flood, r);
     }
 
-    /// Queue a direct-routed multi-hop packet for immediate forwarding on the
-    /// control lane (priority `0` for direct DM/REQ/RESPONSE/ACK traffic)
-    /// rather than delaying it in the flood TDMA calendar.
+    /// Queue a direct-routed multi-hop packet on the control lane, applying any
+    /// `direct.txdelay` airtime holdoff.
     fn queue_direct_forward(&mut self, pkt: Packet) {
         let now = now_ms();
-        let r = self.tx_queue.push_control(pkt, now);
+        let (_, airtime, _, direct_factor) = self.estimate_pkt_airtime(&pkt);
+        let delay = crate::scheduler::direct_forward_delay_ms(airtime, direct_factor);
+        let r = self
+            .tx_queue
+            .push_control_at(pkt, now, now.saturating_add(delay));
         self.note_push(TxLane::Control, r);
     }
 
@@ -335,7 +368,7 @@ impl<'a> MeshEngine<'a> {
     fn note_duplicate_of_pending(&mut self, pkt: &Packet) {
         let now = now_ms();
         self.pending_forwards
-            .retain(|entry| entry.queued_at_ms.saturating_add(8000) >= now);
+            .retain(|entry| entry.expires_at_ms >= now);
         let hash = pkt.calculate_packet_hash();
         if let Some(index) = self
             .pending_forwards
@@ -440,8 +473,7 @@ impl<'a> MeshEngine<'a> {
                 if relay.path_len < 64 {
                     relay.path[relay.path_len as usize] = (snr.saturating_mul(4)) as u8;
                     relay.path_len += 1;
-                    let r = self.tx_queue.push_control(relay, now_ms());
-                    self.note_push(TxLane::Control, r);
+                    self.queue_direct_forward(relay);
                 }
                 return InboundAction::Forwarded;
             }
@@ -583,7 +615,7 @@ impl<'a> MeshEngine<'a> {
         let mut consumed = false;
         let action = (|| {
             match pkt.payload_type() {
-            PAYLOAD_TYPE_ADVERT => self.handle_inbound_advert(&pkt, is_dupe, already_in_path),
+            PAYLOAD_TYPE_ADVERT => self.handle_inbound_advert(&pkt, snr, is_dupe, already_in_path),
             PAYLOAD_TYPE_GRP_TXT => self.handle_inbound_grp_txt(&pkt, is_dupe),
             PAYLOAD_TYPE_TXT_MSG => self.handle_inbound_txt_msg(&pkt, is_dupe, &mut consumed),
             PAYLOAD_TYPE_ACK => {
@@ -694,7 +726,7 @@ impl<'a> MeshEngine<'a> {
         {
             let mut repeat_pkt = pkt.clone();
             repeat_pkt.append_hop_bytes(self.identity.pub_key());
-            self.queue_forward(repeat_pkt);
+            self.queue_forward(repeat_pkt, snr);
         }
 
         action
@@ -704,6 +736,7 @@ impl<'a> MeshEngine<'a> {
     fn handle_inbound_advert(
         &mut self,
         pkt: &Packet,
+        snr: i8,
         is_dupe: bool,
         already_in_path: bool,
     ) -> InboundAction {
@@ -723,7 +756,7 @@ impl<'a> MeshEngine<'a> {
             {
                 let mut repeat_pkt = pkt.clone();
                 repeat_pkt.append_hop_bytes(self.identity.pub_key());
-                self.queue_forward(repeat_pkt);
+                self.queue_forward(repeat_pkt, snr);
             }
             InboundAction::ReceivedAdvert(adv)
         } else {
@@ -1277,16 +1310,6 @@ impl<'a> MeshEngine<'a> {
 
     fn peer_path(&self, pub_key: &[u8; 32]) -> (u8, [u8; 64]) {
         self.context.peer_path(pub_key)
-    }
-
-    fn finish_outbound(
-        &mut self,
-        pkt: Packet,
-        route: u8,
-        path_len: u8,
-        path: &[u8; 64],
-    ) -> Packet {
-        self.finish_outbound_at(pkt, route, path_len, path, 0)
     }
 
     fn finish_outbound_at(
@@ -2153,5 +2176,50 @@ mod tests {
             AckPacket::decode(&queued.packet.payload[..queued.packet.payload_len]).unwrap();
         assert_eq!(ack.tail_len, 0);
         assert_eq!(ack.crc, expected_crc);
+    }
+
+    #[test]
+    fn forwarding_delays_follow_rxdelay_and_direct_txdelay() {
+        let _guard = crate::state::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = crate::state::RADIO_SETTINGS.lock(|r| *r.borrow());
+
+        crate::state::RADIO_SETTINGS.lock(|r| {
+            let mut s = r.borrow_mut();
+            s.sf = 10;
+            s.bw_khz = 125;
+            s.cr = 5;
+            s.rx_delay_base = 10.0;
+            s.direct_tx_delay_factor = 0.5;
+        });
+
+        let id = identity();
+        let self_hash = id.pub_key()[0];
+        let mut engine = MeshEngine::new(id, ADV_TYPE_REPEATER, &TestContext);
+        engine.allow_forward = true;
+
+        // Weak-SNR flood packet gets a positive rxdelay anchor.
+        let mut flood = Packet::new(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_RAW_CUSTOM);
+        flood.set_payload(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let _ = engine.handle_inbound_packet(flood, -15);
+        let q_flood = engine.tx_queue.pop().expect("flood forwarded");
+        assert_eq!(q_flood.lane, TxLane::Flood);
+        assert!(q_flood.due_at_ms > q_flood.queued_at_ms);
+        assert_eq!(
+            engine.pending_forwards[0].expires_at_ms,
+            q_flood.due_at_ms.saturating_add(8_000)
+        );
+
+        // Direct multi-hop relay gets a positive direct.txdelay holdoff.
+        let mut direct = Packet::new(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_RAW_CUSTOM);
+        direct.set_payload(&[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+        direct.set_path_hash_size_and_count(1, 2);
+        direct.path[0] = self_hash;
+        direct.path[1] = 0x55;
+        let _ = engine.handle_inbound_packet(direct, 5);
+        let q_direct = engine.tx_queue.pop().expect("direct forwarded");
+        assert_eq!(q_direct.lane, TxLane::Control);
+        assert!(q_direct.due_at_ms > q_direct.queued_at_ms);
+
+        crate::state::RADIO_SETTINGS.lock(|r| *r.borrow_mut() = saved);
     }
 }

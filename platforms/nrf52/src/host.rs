@@ -21,23 +21,26 @@ pub fn set_leds_disabled(disabled: bool) {
     }
 }
 
-fn softdevice_active() -> bool {
-    ferrix_core::state::BLE_STATUS.load(Ordering::Relaxed) >= 3
-}
-
 /// Protocol/CLI host shared by nRF52 boards.
 pub struct NrfCompanionHost {
     board_line: &'static str,
     external_profile: bool,
+    default_adc_scale: u32,
 }
 
 impl NrfCompanionHost {
     /// `board_line` is the CLI's board description; `external_profile` is
-    /// `true` when contacts and messages live on external flash.
-    pub const fn new(board_line: &'static str, external_profile: bool) -> Self {
+    /// `true` when contacts and messages live on external flash;
+    /// `default_adc_scale` is the board's `BATTERY_ADC_SCALE` numerator.
+    pub const fn new(
+        board_line: &'static str,
+        external_profile: bool,
+        default_adc_scale: u32,
+    ) -> Self {
         Self {
             board_line,
             external_profile,
+            default_adc_scale,
         }
     }
 }
@@ -48,7 +51,7 @@ impl CompanionHost for NrfCompanionHost {
     }
 
     fn mcu_temperature_tenths_c(&self) -> Option<i16> {
-        crate::startup::mcu_temperature_tenths_c(softdevice_active())
+        crate::startup::mcu_temperature_tenths_c()
     }
 
     fn set_callsign(&self, name: &str) {
@@ -81,6 +84,14 @@ impl CompanionHost for NrfCompanionHost {
 
     fn advert_remember(&self, pub_key: &[u8; 32], payload: &[u8]) {
         ferrix_core::storage::adverts::remember(pub_key, payload);
+    }
+
+    fn gps_enabled(&self) -> bool {
+        crate::gnss::gps_enabled()
+    }
+
+    fn set_gps_enabled(&self, on: bool) {
+        crate::gnss::set_gps_enabled(on);
     }
 
     fn reboot(&self) -> ! {
@@ -180,23 +191,16 @@ impl CliHost for NrfCompanionHost {
         ferrix_core::storage::adverts::slots()
     }
 
-    fn gps_enabled(&self) -> bool {
-        crate::gnss::gps_enabled()
-    }
-
-    fn set_gps_enabled(&self, on: bool) {
-        crate::gnss::set_gps_enabled(on);
-    }
-
     fn reboot_to_bootloader(&self) -> ! {
-        crate::reset::reboot_to_bootloader(softdevice_active())
+        crate::reset::reboot_to_bootloader()
     }
 
     fn reboot_to_ota_dfu(&self) -> ! {
-        crate::reset::reboot_to_bootloader_mode(
-            softdevice_active(),
-            crate::reset::BootloaderMode::BleOta,
-        )
+        crate::reset::reboot_to_bootloader_mode(crate::reset::BootloaderMode::BleOta)
+    }
+
+    fn default_adc_multiplier(&self) -> f32 {
+        self.default_adc_scale as f32 / crate::battery::ADC_FULL_SCALE_MV
     }
 
     fn board_line(&self) -> &'static str {

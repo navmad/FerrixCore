@@ -418,6 +418,7 @@ impl CompanionBoard for WioTrackerBoard {
         WioApp::new(
             self.led.take().expect("LED already taken"),
             self.app_fb.take(),
+            self._vbat_en.take(),
             self.battery_adc.take().expect("battery ADC already taken"),
         )
     }

@@ -18,6 +18,15 @@ use crate::types::{
 
 type SharedRawMutex = CriticalSectionRawMutex;
 
+/// Maximum allowed SNR-scored flood RX delay base (`set rxdelay`, tuning params).
+pub const RX_DELAY_BASE_MAX: f32 = 20.0;
+/// Maximum allowed TX delay multiplier (`set txdelay` and `set direct.txdelay`).
+pub const TX_DELAY_FACTOR_MAX: f32 = 2.0;
+/// Default flood TX delay factor (`0.5` = 1x base slot width).
+pub const DEFAULT_TX_DELAY_FACTOR: f32 = 0.5;
+/// Default direct-hop forwarding delay factor.
+pub const DEFAULT_DIRECT_TX_DELAY_FACTOR: f32 = 0.2;
+
 pub static RADIO_SETTINGS: Mutex<SharedRawMutex, RefCell<RadioSettings>> =
     Mutex::new(RefCell::new(RadioSettings {
         frequency_hz: 910_525_000,
@@ -31,6 +40,13 @@ pub static RADIO_SETTINGS: Mutex<SharedRawMutex, RefCell<RadioSettings>> =
         path_hash_mode: 0,
         rx_duty_cycle: false,
         airtime_factor_tenths: 90,
+        rx_boosted_gain: true,
+        cad_enabled: true,
+        interference_threshold: 0,
+        agc_reset_interval_4s: 0,
+        rx_delay_base: 0.0,
+        tx_delay_factor: DEFAULT_TX_DELAY_FACTOR,
+        direct_tx_delay_factor: DEFAULT_DIRECT_TX_DELAY_FACTOR,
     }));
 
 /// Frequencies where off-grid client repeat is permitted.
@@ -210,8 +226,10 @@ pub fn set_device_time(epoch: u32) {
 pub static BLE_STATUS: AtomicU32 = AtomicU32::new(0);
 /// True while a companion app is connected over BLE (for the dashboard).
 pub static BLE_CONNECTED: AtomicBool = AtomicBool::new(false);
+/// Default BLE pairing PIN used when unset or reset with `0`.
+pub const DEFAULT_BLE_PIN: u32 = 123_456;
 /// Pairing PIN reported to the app and used by the security handler.
-pub static BLE_PIN: AtomicU32 = AtomicU32::new(123456);
+pub static BLE_PIN: AtomicU32 = AtomicU32::new(DEFAULT_BLE_PIN);
 
 /// External QSPI flash status (0 = not initialized, 1 = ready, 2 = ID
 /// mismatch, 3 = I/O error).
@@ -405,6 +423,49 @@ pub fn format_local_hhmm(epoch: u64) -> heapless::String<8> {
     let mut out = heapless::String::new();
     let _ = write!(out, "{:02}:{:02}", secs / 3600, (secs % 3600) / 60);
     out
+}
+
+/// Maximum BLE advertising Complete Local Name payload (31-byte scan response minus 2-byte AD header).
+pub const BLE_NAME_MAX: usize = 29;
+
+/// Custom BLE advertising name (empty = default `MeshCore-<callsign>`).
+pub static BLE_NAME: Mutex<SharedRawMutex, RefCell<heapless::String<32>>> =
+    Mutex::new(RefCell::new(heapless::String::new()));
+
+pub fn ble_name() -> heapless::String<32> {
+    BLE_NAME.lock(|n| n.borrow().clone())
+}
+
+pub fn set_ble_name(name: &str) {
+    BLE_NAME.lock(|n| {
+        let mut s = n.borrow_mut();
+        s.clear();
+        let _ = s.push_str(&name[..name.floor_char_boundary(name.len().min(BLE_NAME_MAX))]);
+    });
+}
+
+/// Maximum allowed battery ADC multiplier override (`0.0` = board default).
+pub const ADC_MULTIPLIER_MAX: f32 = 10.0;
+
+/// Battery ADC multiplier override (`0.0` = board default, `0.0..=ADC_MULTIPLIER_MAX`).
+static ADC_MULTIPLIER_BITS: AtomicU32 = AtomicU32::new(0);
+
+pub fn adc_multiplier() -> f32 {
+    let v = f32::from_bits(ADC_MULTIPLIER_BITS.load(Ordering::Relaxed));
+    if v.is_finite() && (0.0..=ADC_MULTIPLIER_MAX).contains(&v) {
+        v
+    } else {
+        0.0
+    }
+}
+
+pub fn set_adc_multiplier(mult: f32) {
+    let clean = if mult.is_finite() && (0.0..=ADC_MULTIPLIER_MAX).contains(&mult) && mult != 0.0 {
+        mult
+    } else {
+        0.0
+    };
+    ADC_MULTIPLIER_BITS.store(clean.to_bits(), Ordering::Relaxed);
 }
 
 pub const DEFAULT_PUBLIC_SECRET: [u8; 16] = [

@@ -699,6 +699,14 @@ pub trait CompanionHost: Send + Sync {
     fn request_factory_reset(&self);
     fn queue_consume_now(&self);
     fn advert_remember(&self, pub_key: &[u8; 32], payload: &[u8]);
+    /// Return whether GPS is logically enabled (for `CMD_GET_CUSTOM_VARS` and CLI).
+    fn gps_enabled(&self) -> bool {
+        crate::gps::gps_enabled()
+    }
+    /// Enable or disable GPS (for `CMD_SET_CUSTOM_VAR` and CLI).
+    fn set_gps_enabled(&self, on: bool) {
+        crate::gps::set_gps_enabled(on);
+    }
     /// Reset the node. Does not return.
     fn reboot(&self) -> !;
 }
@@ -1192,17 +1200,22 @@ impl<'a> CompanionNode<'a> {
             CMD_SET_TUNING_PARAMS => {
                 let mut ok = false;
                 if payload.len() >= 9 {
-                    self.rx_delay_ms =
+                    let rx_ms =
                         u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+                    let rx_delay_base = ((rx_ms as f32) / 1000.0)
+                        .clamp(0.0, crate::state::RX_DELAY_BASE_MAX);
                     let af_milli =
                         u32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]);
-                    let af_tenths = ((af_milli / 100) as u8).min(90);
+                    let af_tenths = (af_milli / 100).min(90) as u8;
                     let changed = crate::state::RADIO_SETTINGS.lock(|r| {
                         let mut s = r.borrow_mut();
-                        let changed = s.airtime_factor_tenths != af_tenths;
+                        let changed = s.airtime_factor_tenths != af_tenths
+                            || s.rx_delay_base.to_bits() != rx_delay_base.to_bits();
                         s.airtime_factor_tenths = af_tenths;
+                        s.rx_delay_base = rx_delay_base;
                         changed
                     });
+                    self.rx_delay_ms = (rx_delay_base * 1000.0 + 0.5) as u32;
                     self.airtime_factor_milli = af_tenths as u32 * 100;
                     if changed {
                         self.host.request_save_config();
@@ -1215,10 +1228,19 @@ impl<'a> CompanionNode<'a> {
             }
 
             CMD_GET_TUNING_PARAMS => {
+                let (rx_ms, af_milli) = crate::state::RADIO_SETTINGS.lock(|r| {
+                    let s = r.borrow();
+                    (
+                        (s.rx_delay_base * 1000.0 + 0.5) as u32,
+                        s.airtime_factor_tenths as u32 * 100,
+                    )
+                });
+                self.rx_delay_ms = rx_ms;
+                self.airtime_factor_milli = af_milli;
                 let mut resp = Vec::<u8, 9>::new();
                 let _ = resp.push(RESP_CODE_TUNING);
-                let _ = resp.extend_from_slice(&self.rx_delay_ms.to_le_bytes());
-                let _ = resp.extend_from_slice(&self.airtime_factor_milli.to_le_bytes());
+                let _ = resp.extend_from_slice(&rx_ms.to_le_bytes());
+                let _ = resp.extend_from_slice(&af_milli.to_le_bytes());
                 emit(&resp);
             }
 
@@ -1562,7 +1584,7 @@ impl<'a> CompanionNode<'a> {
             CMD_SEND_CHANNEL_MSG => {
                 // [CMD(3), txt_type, channel_idx, timestamp u32 LE, text...]
                 let mut err = None;
-                if payload.len() < 8 {
+                if payload.len() < 7 {
                     err = Some(ERR_ILLEGAL_ARG);
                 } else {
                     let txt_type = payload[1];
@@ -2390,7 +2412,11 @@ impl<'a> CompanionNode<'a> {
                     ]);
                     // Zero keeps the static default rather than programming
                     // an unusable all-zero passkey.
-                    let pin = if raw == 0 { 123_456 } else { raw };
+                    let pin = if raw == 0 {
+                        crate::state::DEFAULT_BLE_PIN
+                    } else {
+                        raw
+                    };
                     if (100_000..=999_999).contains(&pin) {
                         let changed = crate::state::BLE_PIN.swap(pin, Ordering::Relaxed) != pin;
                         // The app applies a new PIN by rebooting the node as
@@ -2406,16 +2432,45 @@ impl<'a> CompanionNode<'a> {
             }
 
             CMD_GET_CUSTOM_VARS => {
-                // No device-specific custom variables are exposed yet.
-                let mut resp = Vec::<u8, 4>::new();
+                let mut resp = Vec::<u8, 32>::new();
                 let _ = resp.push(RESP_CODE_CUSTOM_VARS);
+                if self.capabilities & CAP_GPS != 0 {
+                    let _ = resp.extend_from_slice(if self.host.gps_enabled() {
+                        b"gps:1"
+                    } else {
+                        b"gps:0"
+                    });
+                }
                 emit(&resp);
             }
 
             CMD_SET_CUSTOM_VAR => {
-                let ok = payload.len() >= 4;
+                let mut ok = false;
+                if payload.len() >= 4 {
+                    if let Ok(raw) = core::str::from_utf8(&payload[1..]) {
+                        let raw = raw.trim_end_matches('\0');
+                        if let Some((key, val)) = raw.split_once(':') {
+                            if key == "gps" && self.capabilities & CAP_GPS != 0 {
+                                if let Some(on) = match val {
+                                    "0" => Some(false),
+                                    "1" => Some(true),
+                                    _ => None,
+                                } {
+                                    self.host.set_gps_enabled(on);
+                                    self.host.request_save_config();
+                                    ok = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut resp = Vec::<u8, 4>::new();
-                let _ = resp.push(if ok { RESP_CODE_OK } else { RESP_CODE_ERR });
+                if ok {
+                    let _ = resp.push(RESP_CODE_OK);
+                } else {
+                    let _ = resp.push(RESP_CODE_ERR);
+                    let _ = resp.push(ERR_ILLEGAL_ARG);
+                }
                 emit(&resp);
             }
 
@@ -2445,7 +2500,7 @@ impl<'a> CompanionNode<'a> {
                         scope.force_unscoped = false;
                     });
                     ok = true;
-                } else if payload.len() == 2 && payload[1] == 1 {
+                } else if payload.len() >= 2 && payload[1] == 1 {
                     SCOPE.lock(|s| {
                         let mut scope = s.borrow_mut();
                         scope.send_key = None;
@@ -5021,6 +5076,143 @@ mod tests {
         crate::state::set_identity(saved_pub, saved_prv);
         crate::ecdh::invalidate();
         while crate::command::USB_COMMAND_CHANNEL.try_receive().is_ok() {}
+    }
+
+    #[test]
+    fn empty_channel_msg_flood_scope_custom_vars_and_tuning_params() {
+        let _guard = crate::state::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drain_usb_commands();
+
+        struct GpsHost {
+            gps: core::sync::atomic::AtomicBool,
+        }
+        impl CompanionHost for GpsHost {
+            fn battery_millivolts(&self) -> u16 { 4_000 }
+            fn set_callsign(&self, _name: &str) {}
+            fn set_custom_priv_key(&self, _key: [u8; 64]) {}
+            fn set_path_hash_mode(&self, _mode: u8) {}
+            fn request_save_config(&self) {}
+            fn request_radio_config(&self) {}
+            fn request_factory_reset(&self) {}
+            fn queue_consume_now(&self) {}
+            fn advert_remember(&self, _pub_key: &[u8; 32], _payload: &[u8]) {}
+            fn gps_enabled(&self) -> bool { self.gps.load(core::sync::atomic::Ordering::Relaxed) }
+            fn set_gps_enabled(&self, enabled: bool) {
+                self.gps.store(enabled, core::sync::atomic::Ordering::Relaxed);
+            }
+            fn reboot(&self) -> ! { panic!("reboot") }
+        }
+
+        let host = GpsHost { gps: core::sync::atomic::AtomicBool::new(true) };
+        let saved_radio = crate::state::RADIO_SETTINGS.lock(|r| *r.borrow());
+        let saved_ch0 = crate::state::CHANNELS.lock(|c| c.borrow()[0].clone());
+        crate::state::CHANNELS.lock(|c| {
+            c.borrow_mut()[0].secret = [0x11; 16];
+        });
+
+        let mut node = CompanionNode::new("node", "board", CAP_GPS, [1; 32], [2; 64], &host);
+
+        // 1. Empty channel message (7-byte payload) succeeds.
+        let mut resp = Vec::<u8, 64>::new();
+        poll_sync(node.handle_command(&[CMD_SEND_CHANNEL_MSG, 0, 0, 1, 2, 3, 4], |r| {
+            let _ = resp.extend_from_slice(r);
+        }));
+        assert_eq!(resp.as_slice(), &[RESP_CODE_OK]);
+        match crate::command::USB_COMMAND_CHANNEL.try_receive() {
+            Ok(crate::command::UsbCommand::SendGroupText { channel_idx, text, .. }) => {
+                assert_eq!(channel_idx, 0);
+                assert!(text.is_empty());
+            }
+            other => panic!("expected empty SendGroupText, got {other:?}"),
+        }
+
+        // 2. Unscoped flood scope accepts len >= 2 (e.g. 2 bytes or trailing zeros).
+        let mut set_scope = [0u8; 18];
+        set_scope[0] = CMD_SET_FLOOD_SCOPE_KEY;
+        set_scope[1] = 0;
+        set_scope[2..18].copy_from_slice(&[0xAA; 16]);
+        resp.clear();
+        poll_sync(node.handle_command(&set_scope, |r| {
+            let _ = resp.extend_from_slice(r);
+        }));
+        assert_eq!(resp.as_slice(), &[RESP_CODE_OK]);
+        assert!(crate::state::flood_scope_send().is_some());
+
+        resp.clear();
+        poll_sync(node.handle_command(&[CMD_SET_FLOOD_SCOPE_KEY, 1, 0, 0], |r| {
+            let _ = resp.extend_from_slice(r);
+        }));
+        assert_eq!(resp.as_slice(), &[RESP_CODE_OK]);
+        assert!(crate::state::flood_scope_send().is_none());
+
+        // 3. Custom vars get/set for `gps`.
+        resp.clear();
+        poll_sync(node.handle_command(&[CMD_GET_CUSTOM_VARS], |r| {
+            let _ = resp.extend_from_slice(r);
+        }));
+        assert_eq!(resp.as_slice(), b"\x15gps:1");
+
+        resp.clear();
+        poll_sync(node.handle_command(b"\x29gps:0", |r| {
+            let _ = resp.extend_from_slice(r);
+        }));
+        assert_eq!(resp.as_slice(), &[RESP_CODE_OK]);
+        assert!(!host.gps_enabled());
+
+        resp.clear();
+        poll_sync(node.handle_command(b"\x29badvar:1", |r| {
+            let _ = resp.extend_from_slice(r);
+        }));
+        assert_eq!(resp.as_slice(), &[RESP_CODE_ERR, ERR_ILLEGAL_ARG]);
+
+        for bad in [&b"\x29gps:"[..], &b"\x29gps:abc"[..]] {
+            resp.clear();
+            poll_sync(node.handle_command(bad, |r| {
+                let _ = resp.extend_from_slice(r);
+            }));
+            assert_eq!(resp.as_slice(), &[RESP_CODE_ERR, ERR_ILLEGAL_ARG]);
+            assert!(!host.gps_enabled());
+        }
+
+        // 4. Tuning params sync to RADIO_SETTINGS and roundtrip via GET.
+        let mut set_tune = [0u8; 9];
+        set_tune[0] = CMD_SET_TUNING_PARAMS;
+        set_tune[1..5].copy_from_slice(&2500u32.to_le_bytes()); // rx_delay_base = 2.5
+        set_tune[5..9].copy_from_slice(&1500u32.to_le_bytes()); // af = 1.5 -> 15 tenths
+        resp.clear();
+        poll_sync(node.handle_command(&set_tune, |r| {
+            let _ = resp.extend_from_slice(r);
+        }));
+        assert_eq!(resp.as_slice(), &[RESP_CODE_OK]);
+        let (rx_base, af_tenths) = crate::state::RADIO_SETTINGS.lock(|r| {
+            let s = r.borrow();
+            (s.rx_delay_base, s.airtime_factor_tenths)
+        });
+        assert!((rx_base - 2.5).abs() < 0.01);
+        assert_eq!(af_tenths, 15);
+
+        resp.clear();
+        poll_sync(node.handle_command(&[CMD_GET_TUNING_PARAMS], |r| {
+            let _ = resp.extend_from_slice(r);
+        }));
+        assert_eq!(resp[0], RESP_CODE_TUNING);
+        assert_eq!(u32::from_le_bytes(resp[1..5].try_into().unwrap()), 2500);
+        assert_eq!(u32::from_le_bytes(resp[5..9].try_into().unwrap()), 1500);
+
+        // Out-of-range af_milli (25_600 -> 256 tenths) must clamp to 90, not wrap u8 to 0.
+        set_tune[5..9].copy_from_slice(&25_600u32.to_le_bytes());
+        resp.clear();
+        poll_sync(node.handle_command(&set_tune, |r| {
+            let _ = resp.extend_from_slice(r);
+        }));
+        assert_eq!(resp.as_slice(), &[RESP_CODE_OK]);
+        let clamped_af = crate::state::RADIO_SETTINGS.lock(|r| r.borrow().airtime_factor_tenths);
+        assert_eq!(clamped_af, 90);
+
+        // Restore global state.
+        crate::state::RADIO_SETTINGS.lock(|r| *r.borrow_mut() = saved_radio);
+        crate::state::CHANNELS.lock(|c| c.borrow_mut()[0] = saved_ch0);
+        drain_usb_commands();
     }
 }
 

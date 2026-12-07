@@ -39,6 +39,7 @@ pub async fn buzzer_task(mut buzzer: PassiveBuzzer<'static>) -> ! {
 pub struct WioApp {
     led: Output<'static>,
     fb: Option<&'static mut Framebuffer>,
+    vbat_en: Option<Output<'static>>,
     has_display: bool,
     battery_adc: saadc::Saadc<'static, 1>,
     battery_filter: ferrix_core::battery::BatteryMvFilter,
@@ -49,6 +50,7 @@ impl WioApp {
     pub fn new(
         led: Output<'static>,
         fb: Option<&'static mut Framebuffer>,
+        vbat_en: Option<Output<'static>>,
         battery_adc: saadc::Saadc<'static, 1>,
     ) -> Self {
         let now = Instant::now();
@@ -61,6 +63,7 @@ impl WioApp {
         Self {
             led,
             fb,
+            vbat_en,
             has_display,
             battery_adc,
             battery_filter,
@@ -136,7 +139,7 @@ impl AppBoard for WioApp {
                 self.fb = Some(fb);
                 false
             }
-            Err(TrySendError::Full(DisplayCmd::SetOn(_))) => unreachable!(),
+            Err(TrySendError::Full(DisplayCmd::SetOn(_) | DisplayCmd::PowerOff)) => unreachable!(),
         }
     }
 
@@ -196,11 +199,47 @@ impl AppBoard for WioApp {
     }
 
     fn reboot_to_ota_dfu(&mut self) -> ! {
-        let sd_active =
-            ferrix_core::state::BLE_STATUS.load(core::sync::atomic::Ordering::Relaxed) >= 3;
-        ferrix_nrf52::reset::reboot_to_bootloader_mode(
-            sd_active,
-            ferrix_nrf52::reset::BootloaderMode::BleOta,
+        ferrix_nrf52::reset::reboot_to_bootloader_mode(ferrix_nrf52::reset::BootloaderMode::BleOta)
+    }
+
+    async fn prepare_power_off(&mut self) {
+        self.power.commit(false);
+        if !self.has_display {
+            return;
+        }
+        if self.fb.is_none() {
+            if let Ok(fb) = embassy_time::with_timeout(
+                embassy_time::Duration::from_secs(2),
+                DISPLAY_RETURN.receive(),
+            )
+            .await
+            {
+                self.fb = Some(fb);
+            }
+        }
+        if self.fb.is_some() {
+            while DISPLAY_CMD.try_receive().is_ok() {}
+        }
+        crate::display::DISPLAY_SLEEP_ACK.reset();
+        if embassy_time::with_timeout(
+            embassy_time::Duration::from_millis(500),
+            DISPLAY_CMD.send(DisplayCmd::PowerOff),
         )
+        .await
+        .is_ok()
+        {
+            let _ = embassy_time::with_timeout(
+                embassy_time::Duration::from_secs(2),
+                crate::display::DISPLAY_SLEEP_ACK.wait(),
+            )
+            .await;
+        }
+    }
+
+    fn power_off(&mut self) -> ! {
+        if let Some(pin) = self.vbat_en.as_mut() {
+            pin.set_low();
+        }
+        ferrix_nrf52::reset::system_power_off()
     }
 }

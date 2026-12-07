@@ -91,6 +91,20 @@ pub struct RadioSettings {
     pub rx_duty_cycle: bool,
     /// Transmit airtime factor in tenths (0..90; af=90 -> 10% duty).
     pub airtime_factor_tenths: u8,
+    /// SX126x RX boosted gain mode (`true` = boosted `0x96`, `false` = power saving `0x94`).
+    pub rx_boosted_gain: bool,
+    /// Run hardware CAD before transmitting (`get/set cad`).
+    pub cad_enabled: bool,
+    /// Interference threshold (`get/set int.thresh`, 0 = disabled).
+    pub interference_threshold: u8,
+    /// Periodic AGC reset interval in 4-second units (`0..=255`, 0 = disabled).
+    pub agc_reset_interval_4s: u8,
+    /// RX delay base (`get/set rxdelay`, `0.0..=20.0`).
+    pub rx_delay_base: f32,
+    /// Flood TX delay factor (`get/set txdelay`, `0.0..=2.0`).
+    pub tx_delay_factor: f32,
+    /// Direct TX delay factor (`get/set direct.txdelay`, `0.0..=2.0`).
+    pub direct_tx_delay_factor: f32,
 }
 
 /// Contact auto-add policy.

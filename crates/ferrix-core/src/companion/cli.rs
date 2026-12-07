@@ -110,10 +110,12 @@ pub trait CliHost: CompanionHost {
     fn set_tx_slot_override(&self, ms: u32);
     fn clear_radio_stats(&self);
     fn advert_slots(&self) -> usize;
-    fn gps_enabled(&self) -> bool;
-    fn set_gps_enabled(&self, on: bool);
     fn reboot_to_bootloader(&self) -> !;
     fn reboot_to_ota_dfu(&self) -> !;
+    /// Default board battery ADC multiplier (`0.0` if unsupported).
+    fn default_adc_multiplier(&self) -> f32 {
+        0.0
+    }
     /// One-line board description for the `board` command.
     fn board_line(&self) -> &'static str;
 }
@@ -336,8 +338,6 @@ pub async fn handle_text_cli<W: TextSink>(
     host: &dyn CliHost,
     echo: bool,
 ) {
-    let storage = host.storage_stats();
-    let radio = host.radio_stats();
     let trimmed = cmd_line.trim();
     if trimmed.is_empty() {
         return;
@@ -350,38 +350,191 @@ pub async fn handle_text_cli<W: TextSink>(
     }
 
     match trimmed {
+        "contacts" | "get contacts" => {
+            let count = DISCOVERED_CONTACTS.lock(|c| c.borrow().len());
+            if count == 0 {
+                let _ = sender
+                    .send(b"  -> No contacts discovered yet (listening for adverts...)\r\n")
+                    .await;
+            } else {
+                let mut hdr = heapless::String::<64>::new();
+                let _ = write!(hdr, "  -> Discovered Contacts ({}):\r\n", count);
+                let _ = sender.send(hdr.as_bytes()).await;
+                let _ = sender
+                    .send(b"  -> ID        TYPE  CALLSIGN        RSSI     SNR   LAT        LON        SEEN\r\n")
+                    .await;
+                for idx in 0..count {
+                    let Some(c) = DISCOVERED_CONTACTS.lock(|c| c.borrow().get(idx).cloned()) else {
+                        continue;
+                    };
+                    let ty = match c.contact_type {
+                        2 => "RPT",
+                        3 => "ROOM",
+                        4 => "SENS",
+                        _ => "CHAT",
+                    };
+                    let mut s = heapless::String::<128>::new();
+                    let _ = write!(
+                        s,
+                        "  -> {:02x}{:02x}{:02x}{:02x}  {:<4}  {:<14}  {:>4}dBm  {:>3}dB  {:>10} {:>10}  {}s\r\n",
+                        c.node_id[0], c.node_id[1], c.node_id[2], c.node_id[3],
+                        ty,
+                        c.callsign.as_str(),
+                        c.rssi, c.snr, c.latitude, c.longitude, c.last_seen_epoch
+                    );
+                    let _ = sender.send(s.as_bytes()).await;
+                }
+            }
+        }
+        "clear contacts" => {
+            DISCOVERED_CONTACTS.lock(|c| {
+                c.borrow_mut().clear();
+            });
+            crate::ecdh::invalidate();
+            crate::storage::contacts::queue_clear().await;
+            let _ = sender.send(b"  -> OK (Contacts cleared)\r\n").await;
+        }
+        "messages" | "inbox" | "get messages" => {
+            let total = MESSAGE_LOG.lock(|m| m.borrow().len());
+            if total == 0 {
+                let _ = sender.send(b"  -> No messages received yet\r\n").await;
+            } else {
+                let _ = sender.send(b"  -> === Recent Messages ===\r\n").await;
+                // Stream in small chunks: a 256-entry clone would overflow the
+                // CLI task stack.
+                let mut start = 0usize;
+                while start < total {
+                    let mut chunk: heapless::Vec<InboxItem, 16> = heapless::Vec::new();
+                    MESSAGE_LOG.lock(|m| {
+                        let list = m.borrow();
+                        if start >= list.len() {
+                            return;
+                        }
+                        let end = (start + 16).min(list.len());
+                        for msg in &list[start..end] {
+                            let _ = chunk.push(msg.clone());
+                        }
+                    });
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    for item in chunk.iter() {
+                        let mut s = heapless::String::<320>::new();
+                        match item {
+                            InboxItem::Text(msg) => {
+                                let mode = if msg.is_direct { "[DM]" } else { "[GRP]" };
+                                let _ = write!(
+                                    s,
+                                    "  -> {} <{}> {}: {} (RSSI: {}dBm, SNR: {}dB)\r\n",
+                                    mode,
+                                    msg.sender.as_str(),
+                                    msg.timestamp,
+                                    msg.text.as_str(),
+                                    msg.rssi,
+                                    msg.snr
+                                );
+                            }
+                            InboxItem::ChannelData(data) => {
+                                let _ = write!(
+                                    s,
+                                    "  -> [DATA] ch {} type {} ({} bytes, SNR: {}dB)\r\n",
+                                    data.channel_idx,
+                                    data.data_type,
+                                    data.data.len(),
+                                    data.snr
+                                );
+                            }
+                        }
+                        let _ = sender.send(s.as_bytes()).await;
+                    }
+                    start += chunk.len();
+                }
+            }
+        }
+        "start ota" | "dfu ota" => {
+            let _ = crate::storage::flush_pending().await;
+            let _ = sender.send(b"  -> OK - rebooting to BLE OTA DFU\r\n").await;
+            if USB_COMMAND_CHANNEL.try_send(UsbCommand::RebootToOtaDfu).is_err() {
+                embassy_time::Timer::after_millis(100).await;
+                host.reboot_to_ota_dfu();
+            }
+        }
+        "start dfu" | "dfu" | "bootloader" => {
+            let _ = crate::storage::flush_pending().await;
+            let _ = sender.send(b"  -> Entering DFU bootloader...\r\n").await;
+            embassy_time::Timer::after_millis(50).await;
+            host.reboot_to_bootloader();
+        }
+        "reboot" => {
+            let _ = crate::storage::flush_pending().await;
+            let _ = sender.send(b"  -> Rebooting device...\r\n").await;
+            embassy_time::Timer::after_millis(50).await;
+            host.reboot();
+        }
+        "poweroff" | "shutdown" => {
+            let _ = crate::storage::flush_pending().await;
+            let _ = sender.send(b"  -> Powering off...\r\n").await;
+            crate::command::request_power_off();
+        }
+        "save" => {
+            host.request_save_config();
+            let _ = crate::storage::flush_pending().await;
+            let _ = sender.send(b"  -> OK (Config saved to flash)\r\n").await;
+        }
+        "help" => {
+            let _ = sender.send(b"  -> Commands:\r\n  ->   Identity: get/set name, get/set ble.name, set pin, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr/radio.rxgain/cad/int.thresh/agc.reset.interval/rxdelay/txdelay/direct.txdelay, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, get/set advert.loc, get/set time, get/set tz.offset, channels\r\n  ->   GPS:      gps, gps on/off, gps fix, gps once [-s], gps period [<dur>], gps firstfix [<dur>], gps sync, gps fix_stats, gps diag, gps advert [none|share|prefs], stats-gps\r\n  ->   System:   save, ver, board, get/set adc.multiplier, get/set leds, get/set buzzer/sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot, poweroff\r\n").await;
+        }
+        _ => {
+            let mut out = heapless::String::<264>::new();
+            let save_now = dispatch_sync_cli(trimmed, node, host, &mut out);
+            if save_now {
+                let _ = crate::storage::config::request_save_config_and_wait().await;
+            }
+            let _ = sender.send(out.as_bytes()).await;
+        }
+    }
+}
+
+/// Non-generic, non-async handler for single-line CLI commands.
+///
+/// Kept out of generic [`handle_text_cli`] so the command table compiles once
+/// in flash rather than once per [`TextSink`] implementation.
+/// Returns `true` when the caller should await `request_save_config_and_wait`.
+#[inline(never)]
+fn dispatch_sync_cli(
+    trimmed: &str,
+    node: &mut CompanionNode<'_>,
+    host: &dyn CliHost,
+    out: &mut heapless::String<264>,
+) -> bool {
+    let mut save_and_wait = false;
+
+    match trimmed {
         "get name" | "name" => {
-            let mut s: heapless::String<64> = heapless::String::new();
             let callsign = crate::state::NODE_CALLSIGN.lock(|c| c.borrow().clone());
-            let _ = write!(s, "  -> > {}\r\n", callsign.as_str());
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "  -> > {}\r\n", callsign.as_str());
         }
         "get role" | "role" => {
-            let _ = sender.send(b"  -> > companion\r\n").await;
+            let _ = out.push_str("  -> > companion\r\n");
         }
         "get public.key" | "get public_key" | "public.key" | "get pubkey" => {
-            let mut s: heapless::String<128> = heapless::String::new();
-            let _ = write!(s, "  -> > ");
+            let _ = out.push_str("  -> > ");
             for b in &node.public_key {
-                let _ = write!(s, "{:02x}", b);
+                let _ = write!(out, "{:02x}", b);
             }
-            let _ = write!(s, "\r\n");
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = out.push_str("\r\n");
         }
         "get prv.key" | "get private_key" | "prv.key" => {
-            let mut s: heapless::String<256> = heapless::String::new();
-            let _ = write!(s, "  -> > ");
+            let _ = out.push_str("  -> > ");
             for b in &node.private_key {
-                let _ = write!(s, "{:02x}", b);
+                let _ = write!(out, "{:02x}", b);
             }
-            let _ = write!(s, "\r\n");
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = out.push_str("\r\n");
         }
         s if s.starts_with("set prv.key ") => {
             let hex_str = s[12..].trim();
             let valid_hex = hex_str.bytes().all(|b| b.is_ascii_hexdigit());
             if valid_hex && hex_str.len() == 128 {
-                // MeshCore's 64-byte expanded key (`scalar ‖ nonce_prefix`).
                 let mut key = [0u8; 64];
                 for i in 0..64 {
                     let hi = hex_to_nibble(hex_str.as_bytes()[i * 2]);
@@ -399,14 +552,13 @@ pub async fn handle_text_cli<W: TextSink>(
                         host.set_custom_priv_key(key);
                         info!("Node expanded private & public key updated via CLI");
                         let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetPrivateKey(key));
-                        let _ = sender.send( b"  -> OK\r\n").await;
+                        let _ = out.push_str("  -> OK\r\n");
                     }
                     None => {
-                        let _ = sender.send( b"  -> Error, reserved public key\r\n").await;
+                        let _ = out.push_str("  -> Error, reserved public key\r\n");
                     }
                 }
             } else if valid_hex && hex_str.len() == 64 {
-                // Convenience: accept a 32-byte seed and expand it for storage.
                 let mut seed = [0u8; 32];
                 for i in 0..32 {
                     let hi = hex_to_nibble(hex_str.as_bytes()[i * 2]);
@@ -424,73 +576,143 @@ pub async fn handle_text_cli<W: TextSink>(
                 host.set_custom_priv_key(key);
                 info!("Node seed imported and expanded; public key updated via CLI");
                 let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetPrivateKey(key));
-                let _ = sender.send( b"  -> OK\r\n").await;
+                let _ = out.push_str("  -> OK\r\n");
             } else {
-                let _ = sender.send( b"  -> Error, expected 64 or 128 hex chars\r\n").await;
+                let _ = out.push_str("  -> Error, expected 64 or 128 hex chars\r\n");
             }
         }
         "set name" => {
-            let _ = sender.send( b"  -> Error, bad chars\r\n").await;
+            let _ = out.push_str("  -> Error, bad chars\r\n");
         }
         s if s.starts_with("set name ") || s.starts_with("name ") => {
-            let new_name = if let Some(rest) = s.strip_prefix("set name ") {
-                rest.trim()
-            } else if let Some(rest) = s.strip_prefix("name ") {
-                rest.trim()
-            } else {
-                ""
-            };
+            let new_name = s
+                .strip_prefix("set name ")
+                .or_else(|| s.strip_prefix("name "))
+                .unwrap_or("")
+                .trim();
 
-            let is_valid = !new_name.is_empty()
-                && new_name.len() <= 31
-                && !new_name.bytes().any(|b| {
-                    b < 0x20
-                        || b > 0x7E
-                        || b == b'['
-                        || b == b']'
-                        || b == b'\\'
-                        || b == b':'
-                        || b == b','
-                        || b == b'?'
-                        || b == b'*'
-                });
-
-            if is_valid {
+            if is_valid_name(new_name) {
                 host.set_callsign(new_name);
                 node.callsign.clear();
                 let _ = node.callsign.push_str(new_name);
                 info!("Node callsign updated to: {}", new_name);
                 let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetName(node.callsign.clone()));
-                let _ = sender.send( b"  -> OK\r\n").await;
+                let _ = out.push_str("  -> OK\r\n");
             } else {
-                let _ = sender.send( b"  -> Error, bad chars\r\n").await;
+                let _ = out.push_str("  -> Error, bad chars\r\n");
+            }
+        }
+        "get ble.name" => {
+            let custom = crate::state::ble_name();
+            if !custom.is_empty() {
+                let _ = write!(out, "> {}\r\n", custom.as_str());
+            } else {
+                let callsign = crate::state::NODE_CALLSIGN.lock(|c| c.borrow().clone());
+                let _ = write!(out, "> MeshCore-{}\r\n", callsign.as_str());
+            }
+        }
+        "set ble.name" => {
+            crate::state::set_ble_name("");
+            host.request_save_config();
+            let callsign = crate::state::NODE_CALLSIGN.lock(|c| c.borrow().clone());
+            let _ = write!(
+                out,
+                "> BLE name reset to MeshCore-{} (reboot to apply)\r\n",
+                callsign.as_str()
+            );
+        }
+        s if s.starts_with("set ble.name ") => {
+            let new_name = s["set ble.name ".len()..].trim();
+            if new_name.len() > crate::state::BLE_NAME_MAX {
+                let _ = write!(
+                    out,
+                    "Error: max {} bytes\r\n",
+                    crate::state::BLE_NAME_MAX
+                );
+            } else if is_valid_name(new_name) {
+                crate::state::set_ble_name(new_name);
+                host.request_save_config();
+                let _ = write!(out, "> BLE name is now {} (reboot to apply)\r\n", new_name);
+            } else {
+                let _ = out.push_str("Error, bad chars\r\n");
+            }
+        }
+        s if s.starts_with("set pin ") => {
+            let arg = s["set pin ".len()..].trim();
+            match arg.parse::<u32>() {
+                Ok(raw) if raw == 0 || (100_000..=999_999).contains(&raw) => {
+                    // Zero resets to the default static passkey rather than
+                    // programming an unusable all-zero passkey.
+                    let pin = if raw == 0 {
+                        crate::state::DEFAULT_BLE_PIN
+                    } else {
+                        raw
+                    };
+                    save_and_wait = crate::state::BLE_PIN
+                        .swap(pin, core::sync::atomic::Ordering::Relaxed)
+                        != pin;
+                    let _ = write!(out, "> pin is now {:06} (reboot to apply)\r\n", pin);
+                }
+                _ => {
+                    let _ = out.push_str("Error: pin must be 0 or 100000-999999\r\n");
+                }
+            }
+        }
+        "get adc.multiplier" => {
+            let override_mult = crate::state::adc_multiplier();
+            let mult = if override_mult > 0.0 {
+                override_mult
+            } else {
+                host.default_adc_multiplier()
+            };
+            if mult <= 0.0 {
+                let _ = out.push_str("Error: unsupported\r\n");
+            } else {
+                let _ = write!(out, "> {:.3}\r\n", mult);
+            }
+        }
+        s if s.starts_with("set adc.multiplier ") => {
+            let arg = s["set adc.multiplier ".len()..].trim();
+            if host.default_adc_multiplier() <= 0.0 {
+                let _ = out.push_str("Error: unsupported\r\n");
+            } else {
+                match arg
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.0..=crate::state::ADC_MULTIPLIER_MAX).contains(v))
+                {
+                    Some(mult) => {
+                        crate::state::set_adc_multiplier(mult);
+                        host.request_save_config();
+                        if mult == 0.0 {
+                            let _ = out.push_str("OK - using default board multiplier\r\n");
+                        } else {
+                            let _ = write!(out, "OK - multiplier set to {:.3}\r\n", mult);
+                        }
+                    }
+                    None => {
+                        let _ = out.push_str("Error, must be from 0 to 10\r\n");
+                    }
+                }
             }
         }
         "ver" => {
-            let mut s: heapless::String<48> = heapless::String::new();
-            let _ = write!(s, "  -> {}\r\n", crate::version::FIRMWARE_VERSION);
-            let _ = sender.send(s.as_bytes()).await;
+            let _ = write!(out, "  -> {}\r\n", crate::version::FIRMWARE_VERSION);
         }
         "board" => {
-            let mut s: heapless::String<64> = heapless::String::new();
-            let _ = write!(s, "  -> {}\r\n", host.board_line());
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "  -> {}\r\n", host.board_line());
         }
         "get freq" => {
             let f = RADIO_SETTINGS.lock(|r| r.borrow().frequency_hz);
-            let mut s: heapless::String<48> = heapless::String::new();
-            let _ = write!(s, "> {:.3}\r\n", f as f32 / 1_000_000.0);
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "> {:.3}\r\n", f as f32 / 1_000_000.0);
         }
         "get radio" | "radio" => {
             let (f, sf, bw, cr) = RADIO_SETTINGS.lock(|r| {
                 let cfg = r.borrow();
                 (cfg.frequency_hz, cfg.sf, cfg.bw_khz, cfg.cr)
             });
-            let mut s: heapless::String<64> = heapless::String::new();
             let bw_str = format_bw(bw);
-            let _ = write!(s, "> {:.3},{},{},{}\r\n", f as f32 / 1_000_000.0, bw_str.as_str(), sf, cr);
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "> {:.3},{},{},{}\r\n", f as f32 / 1_000_000.0, bw_str.as_str(), sf, cr);
         }
         s if s == "set radio" || s.starts_with("set radio ") => {
             let arg = s["set radio".len()..].trim();
@@ -525,9 +747,6 @@ pub async fn handle_text_cli<W: TextSink>(
                         st.bw_khz = bw;
                         st.sf = sf;
                         st.cr = cr;
-                        // The caller owns the new frequency, so the remembered
-                        // off-grid home is no longer valid. Leaving an allowed
-                        // band also clears the client-repeat flag.
                         st.offgrid_home_freq = 0;
                         if !is_offgrid_freq_hz(freq) {
                             st.client_repeat = false;
@@ -541,100 +760,84 @@ pub async fn handle_text_cli<W: TextSink>(
                         cr,
                     });
                     let bw_str = format_bw(bw);
-                    let mut resp: heapless::String<64> = heapless::String::new();
                     let _ = write!(
-                        resp,
+                        out,
                         "OK - {:.3},{},{},{}\r\n",
                         freq as f32 / 1_000_000.0,
                         bw_str.as_str(),
                         sf,
                         cr
                     );
-                    let _ = sender.send( resp.as_bytes()).await;
                 }
                 _ => {
-                    let _ = sender.send(
-                        b"Error: freq 150-960, bw 7-500, sf 5-12, cr 5-8, or default\r\n",
-                    )
-                    .await;
+                    let _ = out.push_str(
+                        "Error: freq 150-960, bw 7-500, sf 5-12, cr 5-8, or default\r\n",
+                    );
                 }
             }
         }
         s if s.starts_with("set freq ") => {
             let val = s[9..].trim();
-            // Accepts "910.525" (MHz), "910525" (kHz), or "910525000" (Hz).
             if let Some(f) = parse_freq_hz(val) {
-                if f >= 150_000_000 && f <= 960_000_000 {
+                if (150_000_000..=960_000_000).contains(&f) {
                     RADIO_SETTINGS.lock(|r| {
                         r.borrow_mut().frequency_hz = f;
                     });
                     host.request_save_config();
                     let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetFrequency(f));
-                    let mut s: heapless::String<64> = heapless::String::new();
-                    let _ = write!(s, "OK - {:.3}\r\n", f as f32 / 1_000_000.0);
-                    let _ = sender.send( s.as_bytes()).await;
+                    let _ = write!(out, "OK - {:.3}\r\n", f as f32 / 1_000_000.0);
                 } else {
-                    let _ = sender.send( b"Error: frequency out of range (150-960 MHz)\r\n").await;
+                    let _ = out.push_str("Error: frequency out of range (150-960 MHz)\r\n");
                 }
             } else {
-                let _ = sender.send( b"Error: invalid frequency format\r\n").await;
+                let _ = out.push_str("Error: invalid frequency format\r\n");
             }
         }
         "get tx" => {
             let tx = RADIO_SETTINGS.lock(|r| r.borrow().tx_power_dbm);
-            let mut s: heapless::String<32> = heapless::String::new();
-            let _ = write!(s, "> {}\r\n", tx);
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "> {}\r\n", tx);
         }
         s if s.starts_with("set tx ") => {
             if let Ok(tx) = s[7..].trim().parse::<i8>() {
-                if tx >= -9 && tx <= 22 {
+                if (-9..=22).contains(&tx) {
                     RADIO_SETTINGS.lock(|r| {
                         r.borrow_mut().tx_power_dbm = tx;
                     });
                     host.request_save_config();
                     let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetTxPower(tx));
-                    let mut s: heapless::String<32> = heapless::String::new();
-                    let _ = write!(s, "OK - tx power={} dBm\r\n", tx);
-                    let _ = sender.send( s.as_bytes()).await;
+                    let _ = write!(out, "OK - tx power={} dBm\r\n", tx);
                 } else {
-                    let _ = sender.send( b"Error: TX power must be between -9 and 22 dBm\r\n").await;
+                    let _ = out.push_str("Error: TX power must be between -9 and 22 dBm\r\n");
                 }
             } else {
-                let _ = sender.send( b"Error: invalid TX power number\r\n").await;
+                let _ = out.push_str("Error: invalid TX power number\r\n");
             }
         }
         "get sf" => {
             let sf = RADIO_SETTINGS.lock(|r| r.borrow().sf);
-            let mut s: heapless::String<32> = heapless::String::new();
-            let _ = write!(s, "> {}\r\n", sf);
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "> {}\r\n", sf);
         }
         s if s.starts_with("set sf ") => {
             let val = s[7..].trim().trim_start_matches("sf").trim_start_matches("SF");
             if let Ok(sf) = val.parse::<u8>() {
-                if sf >= 5 && sf <= 12 {
+                if (5..=12).contains(&sf) {
                     RADIO_SETTINGS.lock(|r| {
                         r.borrow_mut().sf = sf;
                     });
                     host.request_save_config();
                     let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetSpreadingFactor(sf));
-                    let mut s: heapless::String<32> = heapless::String::new();
-                    let _ = write!(s, "OK - {}\r\n", sf);
-                    let _ = sender.send( s.as_bytes()).await;
+                    let _ = write!(out, "OK - {}\r\n", sf);
                 } else {
-                    let _ = sender.send( b"Error: SF must be between 5 and 12\r\n").await;
+                    let _ = out.push_str("Error: SF must be between 5 and 12\r\n");
                 }
             } else {
-                let _ = sender.send( b"Error: invalid SF\r\n").await;
+                let _ = out.push_str("Error: invalid SF\r\n");
             }
         }
         "get bw" => {
             let bw = RADIO_SETTINGS.lock(|r| r.borrow().bw_khz);
-            let mut s: heapless::String<32> = heapless::String::new();
             let bw_str = format_bw(bw);
-            let _ = write!(s, "> {}\r\n", bw_str.as_str());
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "> {}\r\n", bw_str.as_str());
         }
         s if s.starts_with("set bw ") => {
             let val = s[7..].trim();
@@ -644,19 +847,15 @@ pub async fn handle_text_cli<W: TextSink>(
                 });
                 host.request_save_config();
                 let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetBandwidth(bw));
-                let mut s: heapless::String<32> = heapless::String::new();
                 let bw_str = format_bw(bw);
-                let _ = write!(s, "OK - {}\r\n", bw_str.as_str());
-                let _ = sender.send( s.as_bytes()).await;
+                let _ = write!(out, "OK - {}\r\n", bw_str.as_str());
             } else {
-                let _ = sender.send( b"Error: supported BW are 7.8, 10.4, 15.6, 20.8, 31.25, 41.67, 62.5, 125, 250, 500 kHz (or Hz)\r\n").await;
+                let _ = out.push_str("Error: supported BW are 7.8, 10.4, 15.6, 20.8, 31.25, 41.67, 62.5, 125, 250, 500 kHz (or Hz)\r\n");
             }
         }
         "get cr" => {
             let cr = RADIO_SETTINGS.lock(|r| r.borrow().cr);
-            let mut s: heapless::String<32> = heapless::String::new();
-            let _ = write!(s, "> {}\r\n", cr);
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "> {}\r\n", cr);
         }
         s if s.starts_with("set cr ") => {
             let val = s[7..].trim();
@@ -666,18 +865,14 @@ pub async fn handle_text_cli<W: TextSink>(
                 });
                 host.request_save_config();
                 let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetCodingRate(cr));
-                let mut s: heapless::String<32> = heapless::String::new();
-                let _ = write!(s, "OK - 4/{}\r\n", cr);
-                let _ = sender.send( s.as_bytes()).await;
+                let _ = write!(out, "OK - 4/{}\r\n", cr);
             } else {
-                let _ = sender.send( b"Error: supported CR values are 4/5, 4/6, 4/7, 4/8\r\n").await;
+                let _ = out.push_str("Error: supported CR values are 4/5, 4/6, 4/7, 4/8\r\n");
             }
         }
         "get path.hash.mode" | "get hash-mode" | "get hash-size" => {
             let mode = RADIO_SETTINGS.lock(|r| r.borrow().path_hash_mode);
-            let mut resp = heapless::String::<64>::new();
-            let _ = write!(resp, "> {}\r\n", mode);
-            let _ = sender.send( resp.as_bytes()).await;
+            let _ = write!(out, "> {}\r\n", mode);
         }
         s if s.starts_with("set path.hash.mode ") || s.starts_with("set hash-mode ") => {
             let val_str = s.split_whitespace().last().unwrap_or("");
@@ -688,14 +883,12 @@ pub async fn handle_text_cli<W: TextSink>(
                     });
                     host.request_save_config();
                     let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetPathHashMode(mode));
-                    let mut resp = heapless::String::<64>::new();
-                    let _ = write!(resp, "OK\r\n");
-                    let _ = sender.send( resp.as_bytes()).await;
+                    let _ = out.push_str("OK\r\n");
                 } else {
-                    let _ = sender.send( b"Error: path.hash.mode must be 0, 1 or 2\r\n").await;
+                    let _ = out.push_str("Error: path.hash.mode must be 0, 1 or 2\r\n");
                 }
             } else {
-                let _ = sender.send( b"  -> Error: invalid number\r\n").await;
+                let _ = out.push_str("  -> Error: invalid number\r\n");
             }
         }
         s if s.starts_with("set hash-size ") => {
@@ -708,75 +901,187 @@ pub async fn handle_text_cli<W: TextSink>(
                     });
                     host.request_save_config();
                     let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetPathHashMode(mode));
-                    let mut resp = heapless::String::<64>::new();
-                    let _ = write!(resp, "OK\r\n");
-                    let _ = sender.send( resp.as_bytes()).await;
+                    let _ = out.push_str("OK\r\n");
                 } else {
-                    let _ = sender.send( b"Error: hash-size must be 1, 2 or 3 bytes\r\n").await;
+                    let _ = out.push_str("Error: hash-size must be 1, 2 or 3 bytes\r\n");
                 }
             } else {
-                let _ = sender.send( b"  -> Error: invalid number\r\n").await;
+                let _ = out.push_str("  -> Error: invalid number\r\n");
             }
         }
         "get sound" | "get buzzer" => {
             let on = crate::state::buzzer_enabled();
-            let mut s: heapless::String<16> = heapless::String::new();
-            let _ = write!(s, "> {}\r\n", if on { "on" } else { "off" });
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "> {}\r\n", if on { "on" } else { "off" });
         }
-        s if s.starts_with("set sound ") || s.starts_with("set buzzer ") => {
-            let val = s.rsplit_once(' ').map(|(_, v)| v.trim()).unwrap_or("");
+        s if s.starts_with("set buzzer ") => {
+            let val = s["set buzzer ".len()..].trim();
+            let on = matches!(val, "on" | "1" | "true");
+            let off = matches!(val, "off" | "0" | "false");
+            if on || off {
+                crate::state::set_buzzer_enabled(on);
+                host.request_save_config();
+                let _ = out.push_str("OK\r\n");
+            } else {
+                let _ = out.push_str("Error: state must be on or off\r\n");
+            }
+        }
+        s if s.starts_with("set sound ") => {
+            let val = s["set sound ".len()..].trim();
             let on = matches!(val, "on" | "1" | "true");
             let off = matches!(val, "off" | "0" | "false");
             if !on && !off {
-                let _ = sender.send(b"Error: must be on or off\r\n").await;
+                let _ = out.push_str("Error: must be on or off\r\n");
             } else {
                 crate::state::set_buzzer_enabled(on);
                 host.request_save_config();
-                let msg: &[u8] = if on {
-                    b"OK - sound is now ON\r\n"
+                let _ = out.push_str(if on {
+                    "OK - sound is now ON\r\n"
                 } else {
-                    b"OK - sound is now OFF\r\n"
-                };
-                let _ = sender.send(msg).await;
+                    "OK - sound is now OFF\r\n"
+                });
+            }
+        }
+        "get radio.rxgain" => {
+            let on = RADIO_SETTINGS.lock(|r| r.borrow().rx_boosted_gain);
+            let _ = write!(out, "> {}\r\n", if on { "on" } else { "off" });
+        }
+        s if s.starts_with("set radio.rxgain ") => {
+            let val = s["set radio.rxgain ".len()..].trim();
+            let enabled = val.starts_with("on");
+            RADIO_SETTINGS.lock(|r| r.borrow_mut().rx_boosted_gain = enabled);
+            host.request_save_config();
+            host.request_radio_config();
+            let _ = out.push_str("OK\r\n");
+        }
+        "get cad" => {
+            let on = RADIO_SETTINGS.lock(|r| r.borrow().cad_enabled);
+            let _ = write!(out, "> {}\r\n", if on { "on" } else { "off" });
+        }
+        s if s.starts_with("set cad ") => {
+            let val = s["set cad ".len()..].trim();
+            let enabled = val.starts_with("on");
+            RADIO_SETTINGS.lock(|r| r.borrow_mut().cad_enabled = enabled);
+            host.request_save_config();
+            host.request_radio_config();
+            let _ = out.push_str("OK\r\n");
+        }
+        "get int.thresh" => {
+            let thresh = RADIO_SETTINGS.lock(|r| r.borrow().interference_threshold);
+            let _ = write!(out, "> {}\r\n", thresh);
+        }
+        s if s.starts_with("set int.thresh ") => {
+            let val = s["set int.thresh ".len()..].trim();
+            let thresh = val.parse::<i32>().unwrap_or(0).clamp(0, 255) as u8;
+            RADIO_SETTINGS.lock(|r| r.borrow_mut().interference_threshold = thresh);
+            host.request_save_config();
+            let _ = out.push_str("OK\r\n");
+        }
+        "get agc.reset.interval" => {
+            let secs = RADIO_SETTINGS.lock(|r| (r.borrow().agc_reset_interval_4s as u16) * 4);
+            let _ = write!(out, "> {}\r\n", secs);
+        }
+        s if s.starts_with("set agc.reset.interval ") => {
+            let val = s["set agc.reset.interval ".len()..].trim();
+            let secs = val.parse::<i32>().unwrap_or(0).clamp(0, 255 * 4) as u16;
+            let units = (secs / 4) as u8;
+            RADIO_SETTINGS.lock(|r| r.borrow_mut().agc_reset_interval_4s = units);
+            host.request_radio_config();
+            host.request_save_config();
+            let _ = write!(out, "OK - interval rounded to {}\r\n", (units as u16) * 4);
+        }
+        "get rxdelay" => {
+            let d = RADIO_SETTINGS.lock(|r| r.borrow().rx_delay_base);
+            let _ = write!(out, "> {:.2}\r\n", d);
+        }
+        s if s.starts_with("set rxdelay ") => {
+            let val = s["set rxdelay ".len()..].trim();
+            match val
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=crate::state::RX_DELAY_BASE_MAX).contains(v))
+            {
+                Some(d) => {
+                    RADIO_SETTINGS.lock(|r| r.borrow_mut().rx_delay_base = d);
+                    node.rx_delay_ms = (d * 1000.0 + 0.5) as u32;
+                    host.request_save_config();
+                    let _ = out.push_str("OK\r\n");
+                }
+                None => {
+                    let _ = out.push_str("Error, must be 0-20\r\n");
+                }
+            }
+        }
+        "get txdelay" => {
+            let d = RADIO_SETTINGS.lock(|r| r.borrow().tx_delay_factor);
+            let _ = write!(out, "> {:.2}\r\n", d);
+        }
+        s if s.starts_with("set txdelay ") => {
+            let val = s["set txdelay ".len()..].trim();
+            match val
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=crate::state::TX_DELAY_FACTOR_MAX).contains(v))
+            {
+                Some(d) => {
+                    RADIO_SETTINGS.lock(|r| r.borrow_mut().tx_delay_factor = d);
+                    host.request_radio_config();
+                    host.request_save_config();
+                    let _ = out.push_str("OK\r\n");
+                }
+                None => {
+                    let _ = out.push_str("Error, must be 0-2\r\n");
+                }
+            }
+        }
+        "get direct.txdelay" => {
+            let d = RADIO_SETTINGS.lock(|r| r.borrow().direct_tx_delay_factor);
+            let _ = write!(out, "> {:.2}\r\n", d);
+        }
+        s if s.starts_with("set direct.txdelay ") => {
+            let val = s["set direct.txdelay ".len()..].trim();
+            match val
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=crate::state::TX_DELAY_FACTOR_MAX).contains(v))
+            {
+                Some(d) => {
+                    RADIO_SETTINGS.lock(|r| r.borrow_mut().direct_tx_delay_factor = d);
+                    host.request_save_config();
+                    let _ = out.push_str("OK\r\n");
+                }
+                None => {
+                    let _ = out.push_str("Error, must be 0-2\r\n");
+                }
             }
         }
         "get refresh.interval" | "get display.refresh" => {
             let secs = crate::state::display_refresh_interval_secs();
-            let mut s: heapless::String<48> = heapless::String::new();
             if secs == 0 {
-                let _ = write!(s, "  -> > 0 (on update)\r\n");
+                let _ = out.push_str("  -> > 0 (on update)\r\n");
             } else {
-                let _ = write!(s, "  -> > {} s\r\n", secs);
+                let _ = write!(out, "  -> > {} s\r\n", secs);
             }
-            let _ = sender.send(s.as_bytes()).await;
         }
         s if s.starts_with("set refresh.interval ") || s.starts_with("set display.refresh ") => {
             let val = s.rsplit_once(' ').map(|(_, v)| v.trim()).unwrap_or("");
             match val.parse::<u16>() {
                 Ok(secs) if crate::state::set_display_refresh_interval_secs(secs) => {
                     host.request_save_config();
-                    let mut resp: heapless::String<64> = heapless::String::new();
                     if secs == 0 {
-                        let _ = write!(resp, "  -> OK (refresh on update)\r\n");
+                        let _ = out.push_str("  -> OK (refresh on update)\r\n");
                     } else {
-                        let _ = write!(resp, "  -> OK (refresh every {} s)\r\n", secs);
+                        let _ = write!(out, "  -> OK (refresh every {} s)\r\n", secs);
                     }
-                    let _ = sender.send(resp.as_bytes()).await;
                 }
                 _ => {
-                    let _ = sender
-                        .send(b"  -> Error: expected 0 (on update) or 300..=3600 seconds\r\n")
-                        .await;
+                    let _ = out.push_str("  -> Error: expected 0 (on update) or 300..=3600 seconds\r\n");
                 }
             }
         }
         "get multiacks" | "get multi.acks" => {
             let val = crate::state::prefs().multi_acks.min(1);
             node.multi_acks = val;
-            let mut s: heapless::String<16> = heapless::String::new();
-            let _ = write!(s, "> {}\r\n", val);
-            let _ = sender.send(s.as_bytes()).await;
+            let _ = write!(out, "> {}\r\n", val);
         }
         s if s.starts_with("set multiacks ") || s.starts_with("set multi.acks ") => {
             let val = s.rsplit_once(' ').map(|(_, v)| v.trim()).unwrap_or("");
@@ -792,61 +1097,53 @@ pub async fn handle_text_cli<W: TextSink>(
                     node.multi_acks = v;
                     crate::state::update_prefs(|p| p.multi_acks = v);
                     host.request_save_config();
-                    let msg: &[u8] = if v != 0 {
-                        b"OK - multiacks is now ON\r\n"
+                    let _ = out.push_str(if v != 0 {
+                        "OK - multiacks is now ON\r\n"
                     } else {
-                        b"OK - multiacks is now OFF\r\n"
-                    };
-                    let _ = sender.send(msg).await;
+                        "OK - multiacks is now OFF\r\n"
+                    });
                 }
                 None => {
-                    let _ = sender.send(b"Error: must be 0/1 or on/off\r\n").await;
+                    let _ = out.push_str("Error: must be 0/1 or on/off\r\n");
                 }
             }
         }
         "get repeat" => {
-            // For a companion this reflects off-grid mode.
             let on = crate::state::offgrid_active();
-            let mut s: heapless::String<16> = heapless::String::new();
-            let _ = write!(s, "> {}\r\n", if on { "on" } else { "off" });
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "> {}\r\n", if on { "on" } else { "off" });
         }
         s if s.starts_with("set repeat ") => {
             let val = s[11..].trim();
             let on = matches!(val, "on" | "1" | "true");
             let off = matches!(val, "off" | "0" | "false");
             if !on && !off {
-                let _ = sender.send( b"Error: must be on or off\r\n").await;
+                let _ = out.push_str("Error: must be on or off\r\n");
             } else {
                 let change = crate::state::offgrid_set(on);
                 if change.no_band {
-                    let _ = sender.send(
-                        b"Error: no off-grid frequency in this band\r\n",
-                    )
-                    .await;
+                    let _ = out.push_str("Error: no off-grid frequency in this band\r\n");
                 } else {
                     if change.changed {
                         host.request_save_config();
                     }
                     if change.freq_changed {
-                        let _ = host.request_radio_config();
+                        host.request_radio_config();
                     }
                     let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetRepeat(
                         crate::state::forwarding_enabled(),
                     ));
-                    let msg: &[u8] = if on {
-                        b"OK - repeat is now ON\r\n"
+                    let _ = out.push_str(if on {
+                        "OK - repeat is now ON\r\n"
                     } else {
-                        b"OK - repeat is now OFF\r\n"
-                    };
-                    let _ = sender.send( msg).await;
+                        "OK - repeat is now OFF\r\n"
+                    });
                 }
             }
         }
         s if s.starts_with("send ") => {
             let msg = s[5..].trim();
             if msg.is_empty() {
-                let _ = sender.send( b"  -> Error: message cannot be empty\r\n").await;
+                let _ = out.push_str("  -> Error: message cannot be empty\r\n");
             } else {
                 let mut s_msg = heapless::String::<160>::new();
                 let _ = s_msg.push_str(msg);
@@ -859,7 +1156,7 @@ pub async fn handle_text_cli<W: TextSink>(
                     let mut tel = t.borrow_mut();
                     tel.tx_beacons = tel.tx_beacons.saturating_add(1);
                 });
-                let _ = sender.send( b"  -> OK (Group message broadcast queued)\r\n").await;
+                let _ = out.push_str("  -> OK (Group message broadcast queued)\r\n");
             }
         }
         s if s.starts_with("msg ") => {
@@ -909,111 +1206,59 @@ pub async fn handle_text_cli<W: TextSink>(
                                         let mut tel = t.borrow_mut();
                                         tel.tx_beacons = tel.tx_beacons.saturating_add(1);
                                     });
-                                    let mut out_str = heapless::String::<72>::new();
                                     let _ = write!(
-                                        out_str,
+                                        out,
                                         "  -> OK (Direct message queued to {})\r\n",
                                         hex_str
                                     );
-                                    let _ = sender.send( out_str.as_bytes()).await;
                                 } else {
-                                    let _ = sender.send(
-                                        b"  -> Error: message exceeds 160 bytes\r\n",
-                                    )
-                                    .await;
+                                    let _ = out.push_str("  -> Error: message exceeds 160 bytes\r\n");
                                 }
                             }
                             None => {
-                                let _ = sender.send(
-                                    b"  -> Error: no contact with that 4-byte hash\r\n",
-                                )
-                                .await;
+                                let _ = out.push_str("  -> Error: no contact with that 4-byte hash\r\n");
                             }
                         }
                     } else {
-                        let _ = sender.send( b"  -> Error: invalid hex ID or empty text\r\n").await;
+                        let _ = out.push_str("  -> Error: invalid hex ID or empty text\r\n");
                     }
                 } else {
-                    let _ = sender.send( b"  -> Error: target ID must be 8 hex characters (4 bytes)\r\n").await;
+                    let _ = out.push_str("  -> Error: target ID must be 8 hex characters (4 bytes)\r\n");
                 }
             } else {
-                let _ = sender.send( b"  -> Usage: msg <8-hex-id> <message>\r\n").await;
-            }
-        }
-        "contacts" | "get contacts" => {
-            let count = DISCOVERED_CONTACTS.lock(|c| c.borrow().len());
-            if count == 0 {
-                let _ = sender.send( b"  -> No contacts discovered yet (listening for adverts...)\r\n").await;
-            } else {
-                let mut hdr = heapless::String::<64>::new();
-                let _ = write!(hdr, "  -> Discovered Contacts ({}):\r\n", count);
-                let _ = sender.send( hdr.as_bytes()).await;
-                let _ = sender.send( b"  -> ID        TYPE  CALLSIGN        RSSI     SNR   LAT        LON        SEEN\r\n").await;
-                for idx in 0..count {
-                    let Some(c) = DISCOVERED_CONTACTS.lock(|c| c.borrow().get(idx).cloned()) else {
-                        continue;
-                    };
-                    let ty = match c.contact_type {
-                        2 => "RPT",
-                        3 => "ROOM",
-                        4 => "SENS",
-                        _ => "CHAT",
-                    };
-                    let mut s = heapless::String::<128>::new();
-                    let _ = write!(
-                        s,
-                        "  -> {:02x}{:02x}{:02x}{:02x}  {:<4}  {:<14}  {:>4}dBm  {:>3}dB  {:>10} {:>10}  {}s\r\n",
-                        c.node_id[0], c.node_id[1], c.node_id[2], c.node_id[3],
-                        ty,
-                        c.callsign.as_str(),
-                        c.rssi, c.snr, c.latitude, c.longitude, c.last_seen_epoch
-                    );
-                    let _ = sender.send( s.as_bytes()).await;
-                }
+                let _ = out.push_str("  -> Usage: msg <8-hex-id> <message>\r\n");
             }
         }
         "get leds" => {
-            let mut s: heapless::String<32> = heapless::String::new();
-            let _ = write!(s, "  -> > {}\r\n", if host.leds_disabled() { "off" } else { "on" });
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "  -> > {}\r\n", if host.leds_disabled() { "off" } else { "on" });
         }
         "set leds on" | "set leds off" => {
             let disabled = trimmed == "set leds off";
             host.set_leds_disabled(disabled);
-            let _ = sender.send(
-                if disabled {
-                    b"  -> OK (LEDs off)\r\n" as &[u8]
-                } else {
-                    b"  -> OK (LEDs on)\r\n" as &[u8]
-                },
-            )
-            .await;
+            let _ = out.push_str(if disabled {
+                "  -> OK (LEDs off)\r\n"
+            } else {
+                "  -> OK (LEDs on)\r\n"
+            });
         }
         "get rxduty" | "get rx.duty" => {
             let on = RADIO_SETTINGS.lock(|r| r.borrow().rx_duty_cycle);
-            let mut s: heapless::String<32> = heapless::String::new();
-            let _ = write!(s, "  -> > {}\r\n", if on { "on" } else { "off" });
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "  -> > {}\r\n", if on { "on" } else { "off" });
         }
         "set rxduty on" | "set rxduty off" => {
             let on = trimmed == "set rxduty on";
             RADIO_SETTINGS.lock(|r| r.borrow_mut().rx_duty_cycle = on);
             host.request_save_config();
-            let _ = host.request_radio_config();
-            let _ = sender.send(
-                if on {
-                    b"  -> OK (RX duty cycle on)\r\n" as &[u8]
-                } else {
-                    b"  -> OK (RX duty cycle off)\r\n" as &[u8]
-                },
-            )
-            .await;
+            host.request_radio_config();
+            let _ = out.push_str(if on {
+                "  -> OK (RX duty cycle on)\r\n"
+            } else {
+                "  -> OK (RX duty cycle off)\r\n"
+            });
         }
         "get msg.persist" | "get msgpersist" => {
             let on = crate::state::persist_messages();
-            let mut s: heapless::String<32> = heapless::String::new();
-            let _ = write!(s, "  -> > {}\r\n", if on { "on" } else { "off" });
-            let _ = sender.send(s.as_bytes()).await;
+            let _ = write!(out, "  -> > {}\r\n", if on { "on" } else { "off" });
         }
         s if s.starts_with("set msg.persist ") || s.starts_with("set msgpersist ") => {
             let val = s.rsplit_once(' ').map(|(_, v)| v.trim()).unwrap_or("");
@@ -1024,43 +1269,33 @@ pub async fn handle_text_cli<W: TextSink>(
                 || val == "0"
                 || val.eq_ignore_ascii_case("false");
             if !on && !off {
-                let _ = sender.send(b"  -> Error: must be on or off\r\n").await;
+                let _ = out.push_str("  -> Error: must be on or off\r\n");
             } else {
-                if crate::storage::messages::set_persist_messages(on) {
-                    let _ = crate::storage::config::request_save_config_and_wait().await;
-                }
-                let _ = sender
-                    .send(if on {
-                        b"  -> OK (message persistence on)\r\n" as &[u8]
-                    } else {
-                        b"  -> OK (message persistence off)\r\n" as &[u8]
-                    })
-                    .await;
+                save_and_wait = crate::storage::messages::set_persist_messages(on);
+                let _ = out.push_str(if on {
+                    "  -> OK (message persistence on)\r\n"
+                } else {
+                    "  -> OK (message persistence off)\r\n"
+                });
             }
         }
         "get af" => {
             let af = RADIO_SETTINGS.lock(|r| r.borrow().airtime_factor_tenths);
-            let mut s: heapless::String<32> = heapless::String::new();
-            let _ = write!(s, "  -> > {}.{:02}\r\n", af / 10, af % 10);
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "  -> > {}.{:02}\r\n", af / 10, af % 10);
         }
         s if s.starts_with("set af ") => {
             if let Some(af) = parse_decimal_tenths(&s[7..]).map(|v| v.min(90) as u8) {
                 RADIO_SETTINGS.lock(|r| r.borrow_mut().airtime_factor_tenths = af);
                 host.request_save_config();
-                let mut out: heapless::String<48> = heapless::String::new();
                 let _ = write!(out, "  -> OK - af={}.{:02}\r\n", af / 10, af % 10);
-                let _ = sender.send( out.as_bytes()).await;
             } else {
-                let _ = sender.send( b"Error: af must be between 0 and 9\r\n").await;
+                let _ = out.push_str("Error: af must be between 0 and 9\r\n");
             }
         }
         "get dutycycle" | "get duty" => {
             let af = RADIO_SETTINGS.lock(|r| r.borrow().airtime_factor_tenths) as u32;
             let duty_x10 = 10_000 / (af + 10);
-            let mut s: heapless::String<32> = heapless::String::new();
-            let _ = write!(s, "  -> > {}.{}%\r\n", duty_x10 / 10, duty_x10 % 10);
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "  -> > {}.{}%\r\n", duty_x10 / 10, duty_x10 % 10);
         }
         s if s.starts_with("set dutycycle ") || s.starts_with("set duty ") => {
             let arg = s
@@ -1078,32 +1313,28 @@ pub async fn handle_text_cli<W: TextSink>(
                 RADIO_SETTINGS.lock(|r| r.borrow_mut().airtime_factor_tenths = af);
                 host.request_save_config();
                 let duty_x10 = 10_000 / (af as u32 + 10);
-                let mut out: heapless::String<64> = heapless::String::new();
                 let _ = write!(
                     out,
                     "  -> OK - dutycycle={}.{}%\r\n",
                     duty_x10 / 10,
                     duty_x10 % 10
                 );
-                let _ = sender.send( out.as_bytes()).await;
             } else {
-                let _ = sender.send( b"Error: dutycycle must be 10-100%\r\n").await;
+                let _ = out.push_str("Error: dutycycle must be 10-100%\r\n");
             }
         }
         "get autoadd" | "get auto-add" => {
             let a = AUTOADD_SETTINGS.lock(|x| *x.borrow());
             let enabled = (a.manual_add_contacts & 1) == 0 || a.config != 0;
             let mode = if (a.manual_add_contacts & 1) == 0 { "all" } else { "types" };
-            let mut s: heapless::String<96> = heapless::String::new();
             let _ = write!(
-                s,
+                out,
                 "  -> auto-add: {} (mode={}, config=0x{:02X}, max_hops={})\r\n",
                 if enabled { "on" } else { "off" },
                 mode,
                 a.config,
                 a.max_hops
             );
-            let _ = sender.send( s.as_bytes()).await;
         }
         s if s == "set autoadd" || s.starts_with("set autoadd ") => {
             let arg = s["set autoadd".len()..].trim();
@@ -1146,123 +1377,48 @@ pub async fn handle_text_cli<W: TextSink>(
                 node.autoadd_max_hops = max_hops;
                 host.request_save_config();
 
-                let mut s: heapless::String<96> = heapless::String::new();
                 if label == 1 {
-                    let _ = write!(s, "  -> OK (auto-add on)\r\n");
+                    let _ = out.push_str("  -> OK (auto-add on)\r\n");
                 } else if label == 2 {
-                    let _ = write!(s, "  -> OK (auto-add off)\r\n");
+                    let _ = out.push_str("  -> OK (auto-add off)\r\n");
                 } else {
                     let _ = write!(
-                        s,
+                        out,
                         "  -> OK (config=0x{:02X}, max_hops={})\r\n",
                         config, max_hops
                     );
                 }
-                let _ = sender.send( s.as_bytes()).await;
             } else {
-                let _ = sender.send(
-                    b"Error: use set autoadd on|off or set autoadd <config>,<max_hops>\r\n",
-                )
-                .await;
-            }
-        }
-        "clear contacts" => {
-            DISCOVERED_CONTACTS.lock(|c| {
-                c.borrow_mut().clear();
-            });
-            crate::ecdh::invalidate();
-            crate::storage::contacts::queue_clear().await;
-            let _ = sender.send( b"  -> OK (Contacts cleared)\r\n").await;
-        }
-        "messages" | "inbox" | "get messages" => {
-            let total = MESSAGE_LOG.lock(|m| m.borrow().len());
-            if total == 0 {
-                let _ = sender.send( b"  -> No messages received yet\r\n").await;
-            } else {
-                let _ = sender.send( b"  -> === Recent Messages ===\r\n").await;
-                // Stream in small chunks: a 256-entry clone would overflow the
-                // CLI task stack.
-                let mut start = 0usize;
-                while start < total {
-                    let mut chunk: heapless::Vec<InboxItem, 16> = heapless::Vec::new();
-                    MESSAGE_LOG.lock(|m| {
-                        let list = m.borrow();
-                        if start >= list.len() {
-                            return;
-                        }
-                        let end = (start + 16).min(list.len());
-                        for msg in &list[start..end] {
-                            let _ = chunk.push(msg.clone());
-                        }
-                    });
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    for item in chunk.iter() {
-                        let mut s = heapless::String::<320>::new();
-                        match item {
-                            InboxItem::Text(msg) => {
-                                let mode = if msg.is_direct { "[DM]" } else { "[GRP]" };
-                                let _ = write!(
-                                    s,
-                                    "  -> {} <{}> {}: {} (RSSI: {}dBm, SNR: {}dB)\r\n",
-                                    mode,
-                                    msg.sender.as_str(),
-                                    msg.timestamp,
-                                    msg.text.as_str(),
-                                    msg.rssi,
-                                    msg.snr
-                                );
-                            }
-                            InboxItem::ChannelData(data) => {
-                                let _ = write!(
-                                    s,
-                                    "  -> [DATA] ch {} type {} ({} bytes, SNR: {}dB)\r\n",
-                                    data.channel_idx,
-                                    data.data_type,
-                                    data.data.len(),
-                                    data.snr
-                                );
-                            }
-                        }
-                        let _ = sender.send( s.as_bytes()).await;
-                    }
-                    start += chunk.len();
-                }
+                let _ = out.push_str(
+                    "Error: use set autoadd on|off or set autoadd <config>,<max_hops>\r\n",
+                );
             }
         }
         "clear messages" => {
             crate::storage::messages::clear_inbox();
-            let _ = sender.send(b"  -> OK (Messages cleared)\r\n").await;
+            let _ = out.push_str("  -> OK (Messages cleared)\r\n");
         }
         "get tx.slot" => {
-            let override_ms = radio.override_ms;
-            let last = radio.slot_ms;
-            let mut s: heapless::String<80> = heapless::String::new();
-            if override_ms == 0 {
-                let _ = write!(s, "  -> auto (last {} ms)\r\n", last);
+            let radio = host.radio_stats();
+            if radio.override_ms == 0 {
+                let _ = write!(out, "  -> auto (last {} ms)\r\n", radio.slot_ms);
             } else {
-                let _ = write!(s, "  -> {} ms (last {})\r\n", override_ms, last);
+                let _ = write!(out, "  -> {} ms (last {})\r\n", radio.override_ms, radio.slot_ms);
             }
-            let _ = sender.send(s.as_bytes()).await;
         }
         s if s.starts_with("set tx.slot ") => {
             match s[12..].trim().parse::<u32>() {
                 Ok(ms) if ms <= 5000 => {
                     host.set_tx_slot_override(ms);
-                    let _ = sender.send(b"  -> OK\r\n").await;
+                    let _ = out.push_str("  -> OK\r\n");
                 }
                 _ => {
-                    let _ = sender
-                        .send(b"  -> Error, expected: set tx.slot <ms> (0 = auto)\r\n")
-                        .await;
+                    let _ = out.push_str("  -> Error, expected: set tx.slot <ms> (0 = auto)\r\n");
                 }
             }
         }
         "stats-tx" => {
-            let override_ms = radio.override_ms;
-            let slot_ms = radio.slot_ms;
-            let used = radio.used;
+            let radio = host.radio_stats();
             let (control, flood, background, stale, cancelled) =
                 RADIO_TELEMETRY.lock(|t| {
                     let tel = t.borrow();
@@ -1274,13 +1430,12 @@ pub async fn handle_text_cli<W: TextSink>(
                         tel.tx_cancelled,
                     )
                 });
-            let mut s: heapless::String<256> = heapless::String::new();
             let _ = write!(
-                s,
+                out,
                 "  -> {{\"slot_ms\":{},\"auto\":{},\"used\":{},\"ctrl\":{},\"flood\":{},\"bg\":{},\"stale\":{},\"cancel\":{},\"qfull\":[{},{},{}],\"ack\":[{},{},{}]}}\r\n",
-                slot_ms,
-                override_ms == 0,
-                used,
+                radio.slot_ms,
+                radio.override_ms == 0,
+                radio.used,
                 control,
                 flood,
                 background,
@@ -1289,7 +1444,6 @@ pub async fn handle_text_cli<W: TextSink>(
                 radio.queue_full[0], radio.queue_full[1], radio.queue_full[2],
                 radio.ack_stats[0], radio.ack_stats[1], radio.ack_stats[2],
             );
-            let _ = sender.send(s.as_bytes()).await;
         }
         "stats-radio" => {
             let (noise_floor, tx_ms, rx_ms, rssi, snr, retries, dropped, sent) =
@@ -1306,9 +1460,8 @@ pub async fn handle_text_cli<W: TextSink>(
                         tel.tx_beacons,
                     )
                 });
-            let mut s: heapless::String<192> = heapless::String::new();
             let _ = write!(
-                s,
+                out,
                 "  -> {{\"noise_floor\":{},\"last_rssi\":{},\"last_snr\":{:.2},\"tx_air_secs\":{},\"rx_air_secs\":{},\"tx_sent\":{},\"retries\":{},\"dropped\":{}}}\r\n",
                 noise_floor,
                 rssi,
@@ -1319,19 +1472,19 @@ pub async fn handle_text_cli<W: TextSink>(
                 retries,
                 dropped
             );
-            let _ = sender.send(s.as_bytes()).await;
         }
         "stats-agc" => {
             let s = format_stats_agc();
-            let _ = sender.send(s.as_bytes()).await;
+            let _ = out.push_str(s.as_str());
         }
         "agc-reset" => {
             request_agc_reset();
             host.request_radio_config();
-            let _ = sender.send(b"  -> OK (AGC reset scheduled)\r\n").await;
+            let _ = out.push_str("  -> OK (AGC reset scheduled)\r\n");
         }
         "stats-flash" => {
             use core::sync::atomic::Ordering;
+            let storage = host.storage_stats();
             let external = if !storage.external_profile {
                 "internal"
             } else if storage.external_unavailable {
@@ -1344,9 +1497,8 @@ pub async fn handle_text_cli<W: TextSink>(
                 "ready"
             };
             let qspi_id = crate::state::QSPI_ID.load(Ordering::Relaxed);
-            let mut s: heapless::String<256> = heapless::String::new();
             let _ = write!(
-                s,
+                out,
                 "  -> {{\"contacts\":{{\"s\":{},\"e\":{}}},\"messages\":{{\"r\":{},\"e\":{},\"q\":{}}},\"adverts\":{{\"r\":{},\"e\":{}}},\"config\":{{\"s\":{},\"e\":{}}},\"ext\":\"{}\",\"id\":\"{:06x}\",\"ext_drops\":{}}}\r\n",
                 storage.contact_saves,
                 storage.contact_erases,
@@ -1361,25 +1513,114 @@ pub async fn handle_text_cli<W: TextSink>(
                 qspi_id,
                 storage.external_drops
             );
-            let _ = sender.send(s.as_bytes()).await;
+        }
+        "gps" => {
+            let _ = out.push_str("  -> ");
+            crate::gps::format_status(out);
+            let _ = out.push_str("\r\n");
+        }
+        "gps fix" => {
+            let _ = out.push_str("  -> ");
+            crate::gps::format_fix(out);
+            let _ = out.push_str("\r\n");
+        }
+        s if s == "gps once" || s.starts_with("gps once ") => {
+            let sync = s.contains(" -s");
+            let msg = match crate::gps::start_once(sync) {
+                Ok(ok) => ok,
+                Err(err) => err,
+            };
+            let _ = write!(out, "  -> {}\r\n", msg);
         }
         "gps on" => {
             host.set_gps_enabled(true);
-            let _ = sender.send( b"  -> GPS power on\r\n").await;
+            host.request_save_config();
+            let _ = out.push_str("  -> OK\r\n");
         }
         "gps off" => {
             host.set_gps_enabled(false);
-            let _ = sender.send( b"  -> GPS power off\r\n").await;
+            host.request_save_config();
+            let _ = out.push_str("  -> OK\r\n");
         }
-        "gps advert" => {
+        "gps period" => {
+            let secs = crate::gps::gps_period_secs();
+            if secs == 0 {
+                let _ = out.push_str("  -> > 0 (continuous)\r\n");
+            } else {
+                let _ = write!(out, "  -> > {}\r\n", secs);
+            }
+        }
+        s if s.starts_with("gps period ") => {
+            if let Some(secs) = crate::gps::parse_duration(&s["gps period ".len()..]) {
+                crate::gps::set_gps_period_secs(secs);
+                host.set_gps_enabled(true);
+                host.request_save_config();
+                let _ = out.push_str("  -> OK\r\n");
+            } else {
+                let _ = out.push_str("  -> Error, invalid gps period\r\n");
+            }
+        }
+        "gps firstfix" => {
+            let secs = crate::gps::gps_first_fix_timeout_secs();
+            if secs == 0 {
+                let _ = out.push_str("  -> > 0 (no limit)\r\n");
+            } else {
+                let _ = write!(out, "  -> > {}\r\n", secs);
+            }
+        }
+        s if s.starts_with("gps firstfix ") => {
+            match crate::gps::parse_duration(&s["gps firstfix ".len()..]) {
+                Some(secs) if secs <= crate::gps::MAX_FIRST_FIX_TIMEOUT_SECS => {
+                    crate::gps::set_gps_first_fix_timeout_secs(secs);
+                    host.request_save_config();
+                    let _ = out.push_str("  -> OK\r\n");
+                }
+                _ => {
+                    let _ = out.push_str("  -> Error, invalid first fix timeout\r\n");
+                }
+            }
+        }
+        "gps sync" => {
+            crate::gps::request_time_sync();
+            let _ = out.push_str("  -> OK\r\n");
+        }
+        "gps fix_stats" => {
+            let _ = out.push_str("  -> ");
+            crate::gps::format_fix_stats(out);
+            let _ = out.push_str("\r\n");
+        }
+        "gps diag" => {
+            let _ = out.push_str("  -> ");
+            crate::gps::format_diag(out);
+            let _ = out.push_str("\r\n");
+        }
+        "gps advert" | "get advert.loc" => {
             let mode = match crate::state::prefs().advert_loc_policy {
                 1 => "share",
                 2 => "prefs",
                 _ => "none",
             };
-            let mut s: heapless::String<32> = heapless::String::new();
-            let _ = write!(s, "  -> > {}\r\n", mode);
-            let _ = sender.send(s.as_bytes()).await;
+            let _ = write!(out, "  -> > {}\r\n", mode);
+        }
+        s if s.starts_with("set advert.loc ") => {
+            let arg = s["set advert.loc ".len()..].trim();
+            let policy = if arg.eq_ignore_ascii_case("none") {
+                Some(0u8)
+            } else if arg.eq_ignore_ascii_case("share") {
+                Some(1u8)
+            } else if arg.eq_ignore_ascii_case("prefs") {
+                Some(2u8)
+            } else {
+                None
+            };
+            if let Some(val) = policy {
+                node.advert_loc_policy = val;
+                crate::state::update_prefs(|p| p.advert_loc_policy = val);
+                host.request_save_config();
+                let _ = out.push_str("OK\r\n");
+            } else {
+                let _ = out.push_str("Error: must be none, share, or prefs\r\n");
+            }
         }
         s if s.starts_with("gps advert ") => {
             let arg = s["gps advert ".len()..].trim();
@@ -1396,19 +1637,13 @@ pub async fn handle_text_cli<W: TextSink>(
                 node.advert_loc_policy = val;
                 crate::state::update_prefs(|p| p.advert_loc_policy = val);
                 host.request_save_config();
-                let mut s: heapless::String<48> = heapless::String::new();
-                let _ = write!(s, "  -> OK - gps advert {}\r\n", label);
-                let _ = sender.send(s.as_bytes()).await;
+                let _ = write!(out, "  -> OK - gps advert {}\r\n", label);
             } else {
-                let _ = sender
-                    .send(b"  -> Error: use gps advert none|share|prefs\r\n")
-                    .await;
+                let _ = out.push_str("  -> Error: use gps advert none|share|prefs\r\n");
             }
         }
         "get lat" => {
-            let mut s: heapless::String<32> = heapless::String::new();
-            let _ = write!(s, "  -> > {:.6}\r\n", node.latitude);
-            let _ = sender.send(s.as_bytes()).await;
+            let _ = write!(out, "  -> > {:.6}\r\n", node.latitude);
         }
         s if s.starts_with("set lat ") => {
             if let Some(lat) = parse_signed_coord(&s[8..], 90.0) {
@@ -1417,17 +1652,13 @@ pub async fn handle_text_cli<W: TextSink>(
                     lat: (lat * 1_000_000.0) as i32,
                     lon: (node.longitude * 1_000_000.0) as i32,
                 });
-                let _ = sender.send(b"  -> OK\r\n").await;
+                let _ = out.push_str("  -> OK\r\n");
             } else {
-                let _ = sender
-                    .send(b"  -> Error: lat must be between -90 and 90\r\n")
-                    .await;
+                let _ = out.push_str("  -> Error: lat must be between -90 and 90\r\n");
             }
         }
         "get lon" => {
-            let mut s: heapless::String<32> = heapless::String::new();
-            let _ = write!(s, "  -> > {:.6}\r\n", node.longitude);
-            let _ = sender.send(s.as_bytes()).await;
+            let _ = write!(out, "  -> > {:.6}\r\n", node.longitude);
         }
         s if s.starts_with("set lon ") => {
             if let Some(lon) = parse_signed_coord(&s[8..], 180.0) {
@@ -1436,11 +1667,9 @@ pub async fn handle_text_cli<W: TextSink>(
                     lat: (node.latitude * 1_000_000.0) as i32,
                     lon: (lon * 1_000_000.0) as i32,
                 });
-                let _ = sender.send(b"  -> OK\r\n").await;
+                let _ = out.push_str("  -> OK\r\n");
             } else {
-                let _ = sender
-                    .send(b"  -> Error: lon must be between -180 and 180\r\n")
-                    .await;
+                let _ = out.push_str("  -> Error: lon must be between -180 and 180\r\n");
             }
         }
         "stats-wdt" | "watchdog" => {
@@ -1449,9 +1678,8 @@ pub async fn handle_text_cli<W: TextSink>(
             let storage = crate::state::STORAGE_HEARTBEAT.load(Ordering::Relaxed);
             let pets = crate::state::WDT_PETS.load(Ordering::Relaxed);
             let reason = crate::state::RESET_REASON.load(Ordering::Relaxed);
-            let mut s: heapless::String<160> = heapless::String::new();
             let _ = write!(
-                s,
+                out,
                 "  -> {{\"app\":{},\"storage\":{},\"pets\":{},\"reset\":\"0x{:08x}\",\"dog\":{}}}\r\n",
                 app,
                 storage,
@@ -1459,9 +1687,8 @@ pub async fn handle_text_cli<W: TextSink>(
                 reason,
                 (reason & 0x2) != 0
             );
-            let _ = sender.send(s.as_bytes()).await;
         }
-        "stats-gps" | "gps" => {
+        "stats-gps" => {
             let g = crate::state::gps_state();
             let now = embassy_time::Instant::now().as_millis() as u64;
             let age = now.saturating_sub(g.last_update_ms);
@@ -1471,9 +1698,8 @@ pub async fn handle_text_cli<W: TextSink>(
             let lon = if g.longitude.is_finite() { g.longitude } else { 0.0 };
             let alt = if g.altitude_m.is_finite() { g.altitude_m } else { 0.0 };
             let hdop = if g.hdop.is_finite() { g.hdop } else { 0.0 };
-            let mut s: heapless::String<224> = heapless::String::new();
             let _ = write!(
-                s,
+                out,
                 "  -> {{\"power\":{},\"fix\":{},\"sats\":{},\"lat\":{:.6},\"lon\":{:.6},\"alt_m\":{:.1},\"hdop\":{:.1},\"age_ms\":{},\"bytes\":{},\"lines\":{}}}\r\n",
                 host.gps_enabled(),
                 g.fix,
@@ -1486,29 +1712,33 @@ pub async fn handle_text_cli<W: TextSink>(
                 bytes,
                 sentences
             );
-            let _ = sender.send(s.as_bytes()).await;
         }
         "stats-ble" | "get ble" => {
             use core::sync::atomic::Ordering;
             let st = crate::state::BLE_STATUS.load(Ordering::Relaxed);
-            let mut s: heapless::String<256> = heapless::String::new();
             match st {
                 0 => {
-                    let _ = write!(s, "  -> {{\"state\":\"stopped\"}}\r\n");
+                    let _ = out.push_str("  -> {\"state\":\"stopped\"}\r\n");
                 }
                 1 => {
-                    let _ = write!(s, "  -> {{\"state\":\"probing\"}}\r\n");
+                    let _ = out.push_str("  -> {\"state\":\"probing\"}\r\n");
                 }
                 2 => {
-                    let _ = write!(s, "  -> {{\"state\":\"starting\"}}\r\n");
+                    let _ = out.push_str("  -> {\"state\":\"starting\"}\r\n");
                 }
                 3 => {
                     let connected = crate::state::BLE_CONNECTED.load(Ordering::Relaxed);
-                    let callsign = crate::storage::get_callsign();
-                    let _ = write!(s, "  -> {{\"state\":\"active\",\"name\":\"MeshCore-");
-                    write_json_escaped(&mut s, callsign.as_str());
+                    let custom = crate::state::ble_name();
+                    if !custom.is_empty() {
+                        let _ = out.push_str("  -> {\"state\":\"active\",\"name\":\"");
+                        write_json_escaped(out, custom.as_str());
+                    } else {
+                        let callsign = crate::storage::get_callsign();
+                        let _ = out.push_str("  -> {\"state\":\"active\",\"name\":\"MeshCore-");
+                        write_json_escaped(out, callsign.as_str());
+                    }
                     let _ = write!(
-                        s,
+                        out,
                         "\",\"connected\":{},\"bonds\":{},\"loaded\":{},\"saved\":{},\"errors\":{},\"last_err\":{},\"recov\":{}}}\r\n",
                         connected,
                         crate::storage::bonds::count(),
@@ -1522,27 +1752,25 @@ pub async fn handle_text_cli<W: TextSink>(
                 code if code >= 0x1000 => {
                     if let Some((w0, w1)) = host.softdevice_vectors() {
                         let _ = write!(
-                            s,
+                            out,
                             "  -> {{\"state\":\"sd_enable_err\",\"code\":\"0x{:04x}\",\"w0\":\"0x{:08x}\",\"w1\":\"0x{:08x}\"}}\r\n",
                             code & 0xFFF, w0, w1
                         );
                     } else {
                         let _ = write!(
-                            s,
+                            out,
                             "  -> {{\"state\":\"sd_enable_err\",\"code\":\"0x{:04x}\"}}\r\n",
                             code & 0xFFF
                         );
                     }
                 }
                 code => {
-                    let _ = write!(s, "  -> {{\"state\":\"error\",\"code\":{}}}\r\n", code);
+                    let _ = write!(out, "  -> {{\"state\":\"error\",\"code\":{}}}\r\n", code);
                 }
             }
-            let _ = sender.send(s.as_bytes()).await;
         }
         "stats-power" => {
             if let Some(pw) = host.power_clock_stats() {
-                let mut s: heapless::String<256> = heapless::String::new();
                 let mut sd_ret = heapless::String::<16>::new();
                 if pw.sd_dcdc_result == u32::MAX {
                     let _ = write!(sd_ret, "null");
@@ -1550,7 +1778,7 @@ pub async fn handle_text_cli<W: TextSink>(
                     let _ = write!(sd_ret, "{}", pw.sd_dcdc_result);
                 }
                 let _ = write!(
-                    s,
+                    out,
                     "  -> {{\"lfclk_cfg\":\"{}\",\"lfclk_running\":{},\"lfclk_src\":\"{}\",\"lfclkstat\":\"0x{:08x}\",\"dcdc_reg1_cfg\":{},\"dcdc_reg1\":{},\"dcdc_reg0\":{},\"sd_dcdc_ret\":{}}}\r\n",
                     pw.lfclk_config,
                     pw.lfclk_running,
@@ -1561,27 +1789,26 @@ pub async fn handle_text_cli<W: TextSink>(
                     pw.dcdc_reg0_active,
                     sd_ret.as_str()
                 );
-                let _ = sender.send(s.as_bytes()).await;
             } else {
-                let _ = sender.send(b"  -> {\"error\":\"unsupported\"}\r\n").await;
+                let _ = out.push_str("  -> {\"error\":\"unsupported\"}\r\n");
             }
         }
         "stats-core" => {
             let uptime = embassy_time::Instant::now().as_secs();
             let mv = host.battery_millivolts();
-            let pct = crate::battery::millivolts_to_percentage(host.battery_millivolts());
+            let pct = crate::battery::millivolts_to_percentage(mv);
             let errors = crate::state::core_err_flags();
             let queue_len = crate::state::tx_queue_len();
-            let mut s: heapless::String<160> = heapless::String::new();
-            let _ = write!(s, "  -> {{\"battery_mv\":{},\"battery_pct\":{},\"uptime_secs\":{},\"errors\":{},\"queue_len\":{},\"push_drops\":{}}}\r\n", mv, pct, uptime, errors, queue_len, crate::command::push_drops());
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(
+                out,
+                "  -> {{\"battery_mv\":{},\"battery_pct\":{},\"uptime_secs\":{},\"errors\":{},\"queue_len\":{},\"push_drops\":{}}}\r\n",
+                mv, pct, uptime, errors, queue_len, crate::command::push_drops()
+            );
         }
         "battery" | "get battery" | "batt" | "get batt" => {
             let mv = host.battery_millivolts();
-            let pct = crate::battery::millivolts_to_percentage(host.battery_millivolts());
-            let mut s: heapless::String<64> = heapless::String::new();
-            let _ = write!(s, "  -> {} mV ({}%)\r\n", mv, pct);
-            let _ = sender.send( s.as_bytes()).await;
+            let pct = crate::battery::millivolts_to_percentage(mv);
+            let _ = write!(out, "  -> {} mV ({}%)\r\n", mv, pct);
         }
         "stats-packets" => {
             let (tx, rx, flood_tx, direct_tx, flood_rx, direct_rx, recv_errors) =
@@ -1597,13 +1824,11 @@ pub async fn handle_text_cli<W: TextSink>(
                         tel.rx_errors,
                     )
                 });
-            let mut s: heapless::String<192> = heapless::String::new();
             let _ = write!(
-                s,
+                out,
                 "  -> {{\"recv\":{},\"sent\":{},\"flood_tx\":{},\"direct_tx\":{},\"flood_rx\":{},\"direct_rx\":{},\"recv_errors\":{}}}\r\n",
                 rx, tx, flood_tx, direct_tx, flood_rx, direct_rx, recv_errors
             );
-            let _ = sender.send( s.as_bytes()).await;
         }
         "clear stats" => {
             RADIO_TELEMETRY.lock(|t| {
@@ -1631,7 +1856,7 @@ pub async fn handle_text_cli<W: TextSink>(
             });
             crate::state::clear_core_err_flags();
             host.clear_radio_stats();
-            let _ = sender.send( b"  -> OK\r\n").await;
+            let _ = out.push_str("  -> OK\r\n");
         }
         "advert" => {
             RADIO_TELEMETRY.lock(|t| {
@@ -1639,7 +1864,7 @@ pub async fn handle_text_cli<W: TextSink>(
                 tel.tx_beacons = tel.tx_beacons.saturating_add(1);
             });
             let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::TriggerAdvert { flood: true });
-            let _ = sender.send( b"  -> OK (MeshCore Advert broadcast queued)\r\n").await;
+            let _ = out.push_str("  -> OK (MeshCore Advert broadcast queued)\r\n");
         }
         "advert.zerohop" => {
             RADIO_TELEMETRY.lock(|t| {
@@ -1647,26 +1872,24 @@ pub async fn handle_text_cli<W: TextSink>(
                 tel.tx_beacons = tel.tx_beacons.saturating_add(1);
             });
             let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::TriggerAdvert { flood: false });
-            let _ = sender.send(b"  -> OK - zerohop advert sent\r\n").await;
+            let _ = out.push_str("  -> OK - zerohop advert sent\r\n");
         }
         "time" | "get time" | "clock" => {
-            let mut s: heapless::String<32> = heapless::String::new();
             let epoch = get_device_time();
-            let _ = write!(s, "  -> {}\r\n", epoch);
-            let _ = sender.send( s.as_bytes()).await;
+            let _ = write!(out, "  -> {}\r\n", epoch);
         }
         s if s.starts_with("set time ") || s.starts_with("time ") => {
             let time_str = if s.starts_with("set time ") { &s[9..] } else { &s[5..] }.trim();
             let mut epoch = 0u64;
             for &b in time_str.as_bytes() {
-                if b >= b'0' && b <= b'9' {
+                if (b'0'..=b'9').contains(&b) {
                     epoch = epoch.wrapping_mul(10).wrapping_add((b - b'0') as u64);
                 }
             }
             node.epoch_time = epoch;
             set_device_time(epoch as u32);
             let _ = USB_COMMAND_CHANNEL.try_send(UsbCommand::SetTime(epoch));
-            let _ = sender.send( b"  -> OK (Clock synchronized)\r\n").await;
+            let _ = out.push_str("  -> OK (Clock synchronized)\r\n");
         }
         "get tz.offset" => {
             let tz = crate::state::tz_offset_hours();
@@ -1682,9 +1905,7 @@ pub async fn handle_text_cli<W: TextSink>(
                     let _ = hours.push_str("0.0");
                 }
             }
-            let mut s: heapless::String<32> = heapless::String::new();
-            let _ = write!(s, "  -> > {}\r\n", hours.as_str());
-            let _ = sender.send(s.as_bytes()).await;
+            let _ = write!(out, "  -> > {}\r\n", hours.as_str());
         }
         s if s == "set tz.offset" || s.starts_with("set tz.offset ") => {
             let arg = s["set tz.offset".len()..].trim();
@@ -1692,65 +1913,51 @@ pub async fn handle_text_cli<W: TextSink>(
                 Some(hours) => {
                     crate::state::set_tz_offset_hours(hours);
                     host.request_save_config();
-                    let _ = sender.send(b"  -> OK\r\n").await;
+                    let _ = out.push_str("  -> OK\r\n");
                 }
                 None => {
-                    let _ = sender
-                        .send(b"  -> Error, must be from -12 to +14\r\n")
-                        .await;
+                    let _ = out.push_str("  -> Error, must be from -12 to +14\r\n");
                 }
             }
         }
         "channels" | "channel" => {
-            let mut buf: heapless::String<256> = heapless::String::new();
-            let _ = write!(buf, "Channels:\r\n");
+            let _ = out.push_str("Channels:\r\n");
             CHANNELS.lock(|c| {
                 let list = c.borrow();
                 for (i, ch) in list.iter().enumerate() {
                     let name_len = ch.name.iter().position(|&b| b == 0).unwrap_or(32);
                     if name_len > 0 {
                         let name_str = core::str::from_utf8(&ch.name[..name_len]).unwrap_or("<invalid>");
-                        let _ = write!(buf, "  [{}] {}\r\n", i, name_str);
+                        let _ = write!(out, "  [{}] {}\r\n", i, name_str);
                     }
                 }
             });
-            let _ = sender.send( buf.as_bytes()).await;
         }
         "clock sync" | "sync_time" => {
-            let _ = sender.send( b"  -> OK\r\n").await;
-        }
-        "start ota" | "dfu ota" => {
-            let _ = crate::storage::flush_pending().await;
-            let _ = sender.send(b"  -> OK - rebooting to BLE OTA DFU\r\n").await;
-            if USB_COMMAND_CHANNEL.try_send(UsbCommand::RebootToOtaDfu).is_err() {
-                embassy_time::Timer::after_millis(100).await;
-                host.reboot_to_ota_dfu();
-            }
-        }
-        "start dfu" | "dfu" | "bootloader" => {
-            let _ = crate::storage::flush_pending().await;
-            let _ = sender.send( b"  -> Entering DFU bootloader...\r\n").await;
-            embassy_time::Timer::after_millis(50).await;
-            host.reboot_to_bootloader();
-        }
-        "reboot" => {
-            let _ = crate::storage::flush_pending().await;
-            let _ = sender.send( b"  -> Rebooting device...\r\n").await;
-            embassy_time::Timer::after_millis(50).await;
-            host.reboot();
-        }
-        "save" => {
-            host.request_save_config();
-            let _ = crate::storage::flush_pending().await;
-            let _ = sender.send( b"  -> OK (Config saved to flash)\r\n").await;
-        }
-        "help" => {
-            let _ = sender.send( b"  -> Commands:\r\n  ->   Identity: get/set name, get role, get/set lat/lon, get/set prv.key, get public.key\r\n  ->   Radio:    get radio, set radio <freq>,<bw>,<sf>,<cr>, get/set freq/tx/sf/bw/cr, get/set repeat, get/set rxduty, get/set af, get/set dutycycle, get/set path.hash.mode, stats-radio, stats-agc, agc-reset, stats-tx\r\n  ->   Mesh:     send <text>, msg <hex_id> <text>, messages, contacts, get/set autoadd, get/set multiacks, advert, advert.zerohop, gps advert, get/set time, get/set tz.offset, channels\r\n  ->   System:   save, ver, board, get/set leds, get/set sound, get/set refresh.interval, get/set msg.persist, stats-core, stats-packets, stats-flash, stats-ble, stats-gps, stats-power, stats-wdt, clear stats/contacts/messages, start dfu, start ota, reboot\r\n").await;
+            let _ = out.push_str("  -> OK\r\n");
         }
         _ => {
-            let _ = sender.send( b"  -> Unknown command\r\n").await;
+            let _ = out.push_str("  -> Unknown command\r\n");
         }
     }
+
+    save_and_wait
+}
+
+fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 31
+        && !name.bytes().any(|b| {
+            b < 0x20
+                || b > 0x7E
+                || b == b'['
+                || b == b']'
+                || b == b'\\'
+                || b == b':'
+                || b == b','
+                || b == b'?'
+                || b == b'*'
+        })
 }
 
 #[inline(never)]
@@ -1919,8 +2126,7 @@ mod tests {
         fn set_tx_slot_override(&self, _ms: u32) {}
         fn clear_radio_stats(&self) {}
         fn advert_slots(&self) -> usize { 0 }
-        fn gps_enabled(&self) -> bool { false }
-        fn set_gps_enabled(&self, _on: bool) {}
+        fn default_adc_multiplier(&self) -> f32 { 1.70 }
         fn reboot_to_bootloader(&self) -> ! { panic!("bootloader") }
         fn reboot_to_ota_dfu(&self) -> ! { panic!("ota") }
         fn board_line(&self) -> &'static str { "test" }
@@ -2285,5 +2491,200 @@ mod tests {
         assert_eq!(crate::state::tz_offset_hours(), 0.0);
         let (_, got) = stats_reply("get tz.offset", &host);
         assert_eq!(got, "XX|> 0.0");
+    }
+
+    #[test]
+    fn radio_and_device_cli_commands() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_radio = RADIO_SETTINGS.lock(|r| *r.borrow());
+        let saved_ble = crate::state::ble_name();
+        let saved_pin = BLE_PIN.load(Relaxed);
+        let saved_adc = crate::state::adc_multiplier();
+        let saved_buzzer = crate::state::buzzer_enabled();
+        let host = MaxHost { vectors: false };
+
+        // ble.name
+        crate::state::set_ble_name("");
+        let (_, got) = stats_reply("get ble.name", &host);
+        assert!(got.starts_with("XX|> MeshCore-"), "unexpected default ble.name: {got}");
+        let (_, got) = stats_reply("set ble.name MyNode", &host);
+        assert_eq!(got, "XX|> BLE name is now MyNode (reboot to apply)");
+        let (_, got) = stats_reply("get ble.name", &host);
+        assert_eq!(got, "XX|> MyNode");
+        let (_, got) = stats_reply("set ble.name bad:name", &host);
+        assert!(got.contains("Error"));
+        let name_29 = "12345678901234567890123456789";
+        assert_eq!(name_29.len(), crate::state::BLE_NAME_MAX);
+        let (_, got) = stats_reply(&std::format!("set ble.name {name_29}"), &host);
+        assert_eq!(
+            got,
+            std::format!("XX|> BLE name is now {name_29} (reboot to apply)")
+        );
+        let (_, got) = stats_reply("set ble.name 123456789012345678901234567890", &host);
+        assert!(got.contains("Error"));
+        assert_eq!(crate::state::ble_name().as_str(), name_29);
+        let (_, got) = stats_reply("set ble.name 1234567890123456789012345678901", &host);
+        assert!(got.contains("Error"));
+        assert_eq!(crate::state::ble_name().as_str(), name_29);
+        let (_, got) = stats_reply("set ble.name", &host);
+        assert!(got.starts_with("XX|> BLE name reset to MeshCore-"), "got: {got}");
+        assert!(crate::state::ble_name().is_empty());
+
+        // set pin
+        let (_, got) = stats_reply("set pin 654321", &host);
+        assert_eq!(got, "XX|> pin is now 654321 (reboot to apply)");
+        assert_eq!(BLE_PIN.load(Relaxed), 654321);
+        let (_, got) = stats_reply("set pin 0", &host);
+        assert_eq!(got, "XX|> pin is now 123456 (reboot to apply)");
+        assert_eq!(BLE_PIN.load(Relaxed), 123456);
+        let (_, got) = stats_reply("set pin 12345", &host);
+        assert!(got.contains("Error"));
+
+        // adc.multiplier
+        let (_, got) = stats_reply("set adc.multiplier 1.75", &host);
+        assert!(got.contains("OK"));
+        assert!((crate::state::adc_multiplier() - 1.75).abs() < 0.001);
+        let (_, got) = stats_reply("get adc.multiplier", &host);
+        assert_eq!(got, "XX|> 1.750");
+        let (_, got) = stats_reply("set adc.multiplier 0", &host);
+        assert!(got.contains("default"));
+        assert_eq!(crate::state::adc_multiplier(), 0.0);
+        let (_, got) = stats_reply("set adc.multiplier 99", &host);
+        assert!(got.contains("Error"));
+
+        // buzzer
+        let (_, got) = stats_reply("set buzzer off", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(!crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer 1", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer 0", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(!crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer true", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer false", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(!crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer on", &host);
+        assert_eq!(got, "XX|OK");
+        assert!(crate::state::buzzer_enabled());
+        let (_, got) = stats_reply("set buzzer maybe", &host);
+        assert_eq!(got, "XX|Error: state must be on or off");
+
+        // advert.loc
+        let (_, got) = stats_reply("set advert.loc share", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get advert.loc", &host);
+        assert_eq!(got, "XX|> share");
+        let (_, got) = stats_reply("set advert.loc none", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get advert.loc", &host);
+        assert_eq!(got, "XX|> none");
+
+        // Radio preference commands
+        let (_, got) = stats_reply("set radio.rxgain off", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get radio.rxgain", &host);
+        assert_eq!(got, "XX|> off");
+        let (_, got) = stats_reply("set cad off", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get cad", &host);
+        assert_eq!(got, "XX|> off");
+        let (_, got) = stats_reply("set int.thresh 14", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get int.thresh", &host);
+        assert_eq!(got, "XX|> 14");
+        let (_, got) = stats_reply("set agc.reset.interval 20", &host);
+        assert_eq!(got, "XX|OK - interval rounded to 20");
+        let (_, got) = stats_reply("get agc.reset.interval", &host);
+        assert_eq!(got, "XX|> 20");
+        let (_, got) = stats_reply("set rxdelay 1.5", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get rxdelay", &host);
+        assert_eq!(got, "XX|> 1.50");
+        let (_, got) = stats_reply("set txdelay 0.75", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get txdelay", &host);
+        assert_eq!(got, "XX|> 0.75");
+        let (_, got) = stats_reply("set direct.txdelay 0.30", &host);
+        assert_eq!(got, "XX|OK");
+        let (_, got) = stats_reply("get direct.txdelay", &host);
+        assert_eq!(got, "XX|> 0.30");
+
+        // Restore global state.
+        RADIO_SETTINGS.lock(|r| *r.borrow_mut() = saved_radio);
+        crate::state::set_ble_name(saved_ble.as_str());
+        BLE_PIN.store(saved_pin, Relaxed);
+        crate::state::set_adc_multiplier(saved_adc);
+        crate::state::set_buzzer_enabled(saved_buzzer);
+    }
+
+    #[test]
+    fn gps_cli_commands() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::gps::reset_for_test();
+        let host = MaxHost { vectors: false };
+        let run = |cmd: &str| {
+            let mut node = CompanionNode::new("n", "b", 0, [1; 32], [2; 64], &host);
+            let mut out = String::<256>::new();
+            poll_now(reply(&std::format!("XX|{cmd}"), &mut node, &host, &mut out));
+            out.as_str().to_string()
+        };
+
+        assert_eq!(run("gps"), "XX|> off, continuous");
+        assert_eq!(run("gps fix"), "XX|> No fix");
+        assert_eq!(run("gps period"), "XX|> 0 (continuous)");
+        assert_eq!(run("gps firstfix"), "XX|> 3600");
+
+        assert_eq!(run("gps firstfix 0"), "XX|OK");
+        assert_eq!(run("gps firstfix"), "XX|> 0 (no limit)");
+        assert_eq!(run("gps firstfix 2d"), "XX|Error, invalid first fix timeout");
+
+        assert_eq!(run("gps period 5m"), "XX|OK");
+        assert!(crate::gps::gps_enabled());
+        assert_eq!(crate::gps::gps_period_secs(), 300);
+        assert_eq!(run("gps period"), "XX|> 300");
+        assert_eq!(run("gps period bogus"), "XX|Error, invalid gps period");
+
+        assert_eq!(run("gps"), "XX|> on, waiting, no fix, periodic (300s)");
+        assert_eq!(run("gps once"), "XX|OK - waking gps");
+
+        assert_eq!(run("gps off"), "XX|OK");
+        assert!(!crate::gps::gps_enabled());
+
+        assert_eq!(run("gps once -s"), "XX|OK - turning on and acquiring");
+        assert!(crate::gps::gps_enabled());
+
+        // Hardware switch off blocks `gps once` and reports `off(hw)`.
+        crate::gps::configure_hw_switch(true);
+        crate::gps::poll_hw_switch(false, 1);
+        assert_eq!(run("gps once"), "XX|Error, gps hw switch off");
+        assert_eq!(run("gps"), "XX|> on, off(hw), no fix, periodic (300s)");
+        crate::gps::configure_hw_switch(false);
+
+        // Live fix shows up in `gps`, `gps fix`, `gps fix_stats`, `gps diag`, and `stats-gps`.
+        crate::gps::on_hw_state(true);
+        crate::gps::on_uart_bytes(64, 1);
+        crate::gps::on_sentence(
+            b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47",
+            1,
+        );
+        assert_eq!(run("gps fix"), "XX|> Fix (8 sat): 48.117298, 11.516666");
+        assert_eq!(run("gps sync"), "XX|OK");
+        assert_eq!(run("gps fix_stats"), "XX|> ttf:-/- ok:1 miss:0");
+
+        let diag = run("gps diag");
+        assert!(
+            diag.starts_with("XX|> req:1 en:1 ub:64 ua:0 ok:1 bad:0 na:0 sat:8 fix:0 fa:0 "),
+            "got: {diag}"
+        );
+
+        let stats = run("stats-gps");
+        assert!(stats.starts_with("XX|{\"power\":true,"), "got: {stats}");
+
+        crate::gps::reset_for_test();
     }
 }

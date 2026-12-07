@@ -252,6 +252,8 @@ where
     preamble_grace_ms: u64,
     preamble_seen_at: Option<embassy_time::Instant>,
     lbt: LbtState,
+    board_rx_boost: bool,
+    cad_enabled: bool,
     tx_power_dbm: i8,
     rx_armed: bool,
     rx_state: RxState,
@@ -285,7 +287,7 @@ where
             chip: Sx1262,
             tcxo_ctrl: board.tcxo_ctrl,
             use_dcdc: board.use_dcdc,
-            rx_boost: board.rx_boost,
+            rx_boost: board.rx_boost && initial.rx_boost,
         };
         let radio_kind = Sx126x::new(spi, iv, config);
 
@@ -332,6 +334,8 @@ where
             ),
             preamble_seen_at: None,
             lbt: LbtState::new(),
+            board_rx_boost: board.rx_boost,
+            cad_enabled: initial.cad_enabled,
             tx_power_dbm: initial.tx_power_dbm,
             rx_armed: false,
             rx_state: RxState::Idle,
@@ -406,6 +410,8 @@ where
                             new_preamble,
                         );
                         self.lbt.reset();
+                        self.cad_enabled = cfg.cad_enabled;
+                        self.lora.set_rx_boost(self.board_rx_boost && cfg.rx_boost);
                         self.tx_power_dbm = cfg.tx_power_dbm;
                         self.rx_mode = make_rx_mode(
                             cfg.spreading_factor,
@@ -482,36 +488,38 @@ where
         // energy while holding full sensitivity during normal traffic bursts,
         // relaxing only after 60 s of continuous LBT starvation.
         self.rx_armed = false;
-        match embassy_time::with_timeout(
-            Duration::from_millis(500),
-            self.lora
-                .cad_fast_with_offset(&self.mdltn, self.lbt.offset()),
-        )
-        .await
-        {
-            Ok(Ok(true)) => {
-                let now_ms = embassy_time::Instant::now().as_millis();
-                if self.lbt.on_busy(now_ms) {
-                    warn!(
-                        "sx1262: LBT starved 60s; relaxing detPeak offset to {}",
-                        self.lbt.offset()
-                    );
-                } else {
-                    debug!("sx1262: CAD busy; deferring TX");
+        if self.cad_enabled {
+            match embassy_time::with_timeout(
+                Duration::from_millis(500),
+                self.lora
+                    .cad_fast_with_offset(&self.mdltn, self.lbt.offset()),
+            )
+            .await
+            {
+                Ok(Ok(true)) => {
+                    let now_ms = embassy_time::Instant::now().as_millis();
+                    if self.lbt.on_busy(now_ms) {
+                        warn!(
+                            "sx1262: LBT starved 60s; relaxing detPeak offset to {}",
+                            self.lbt.offset()
+                        );
+                    } else {
+                        debug!("sx1262: CAD busy; deferring TX");
+                    }
+                    self.rearm_rx_fast_or_recover().await;
+                    return TxOutcome::ChannelBusy;
                 }
-                self.rearm_rx_fast_or_recover().await;
-                return TxOutcome::ChannelBusy;
-            }
-            Ok(Ok(false)) => {
-                self.lbt.on_clear();
-            }
-            Ok(Err(e)) => {
-                debug!("sx1262: CAD error ({:?}); proceeding with TX", e);
-            }
-            Err(_) => {
-                error!("sx1262: CAD timed out; recovering RX");
-                self.reenter_rx().await;
-                return TxOutcome::Failed;
+                Ok(Ok(false)) => {
+                    self.lbt.on_clear();
+                }
+                Ok(Err(e)) => {
+                    debug!("sx1262: CAD error ({:?}); proceeding with TX", e);
+                }
+                Err(_) => {
+                    error!("sx1262: CAD timed out; recovering RX");
+                    self.reenter_rx().await;
+                    return TxOutcome::Failed;
+                }
             }
         }
 
@@ -693,6 +701,20 @@ where
         min_half_db
     }
 
+    async fn read_rssi_inst_dbm(&mut self) -> Option<i16> {
+        if !self.rx_armed
+            || self.rx_state != RxState::Idle
+            || !matches!(self.rx_mode, RxMode::Continuous)
+        {
+            return None;
+        }
+        self.lora
+            .get_rssi_inst_half_db()
+            .await
+            .ok()
+            .map(|half_db| half_db.div_euclid(2))
+    }
+
     async fn reset_agc(&mut self) -> bool {
         self.rx_armed = false;
         self.rx_state = RxState::Idle;
@@ -714,6 +736,16 @@ where
         };
         self.reenter_rx().await;
         reset_ok && self.rx_armed
+    }
+
+    async fn sleep(&mut self) {
+        self.rx_armed = false;
+        self.rx_state = RxState::Idle;
+        let _ = embassy_time::with_timeout(Duration::from_millis(500), async {
+            let _ = self.lora.enter_standby().await;
+            let _ = self.lora.sleep(false).await;
+        })
+        .await;
     }
 }
 

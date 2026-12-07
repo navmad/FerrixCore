@@ -25,10 +25,14 @@ type SharedRawMutex = CriticalSectionRawMutex;
 
 pub const CONFIG_MAGIC: u32 = 0x4643_4647; // "FCFG"
 pub const CONFIG_VERSION: u16 = 1;
-const DEFAULT_BLE_PIN: u32 = 123_456;
 const SETTINGS_KEY: u16 = 0x0001;
 const CHANNEL_KEY_BASE: u16 = 0x0100;
-const SCRATCH_SIZE: usize = 256;
+const SCRATCH_SIZE: usize = 512;
+
+use crate::state::{
+    DEFAULT_BLE_PIN, DEFAULT_DIRECT_TX_DELAY_FACTOR, DEFAULT_TX_DELAY_FACTOR, RX_DELAY_BASE_MAX,
+    TX_DELAY_FACTOR_MAX,
+};
 
 /// Completed config writes and page erases since boot.
 pub static CONFIG_SAVES: core::sync::atomic::AtomicU32 =
@@ -36,12 +40,26 @@ pub static CONFIG_SAVES: core::sync::atomic::AtomicU32 =
 pub static CONFIG_ERASES: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
-const SETTINGS_RECORD_SIZE: usize = 196;
+const SETTINGS_RECORD_SIZE: usize = 260;
 const LEGACY_SETTINGS_V1_SIZE: usize = 188;
 const CHANNEL_RECORD_SIZE: usize = 52;
 
-const _: () = assert!(SETTINGS_RECORD_SIZE <= SCRATCH_SIZE);
-const _: () = assert!(CHANNEL_RECORD_SIZE <= SCRATCH_SIZE);
+// Reserve 8 bytes for the sequential-storage u16 key and flash-word alignment.
+const _: () = assert!(SETTINGS_RECORD_SIZE + 8 <= SCRATCH_SIZE);
+const _: () = assert!(CHANNEL_RECORD_SIZE + 8 <= SCRATCH_SIZE);
+
+/// Bit 0: RX boosted gain disabled (0 = enabled [default]).
+const RADIO_FLAG_RX_BOOST_DISABLED: u8 = 1 << 0;
+/// Bit 1: hardware CAD disabled (0 = enabled [default]).
+const RADIO_FLAG_CAD_DISABLED: u8 = 1 << 1;
+/// Bit 2: `tx_delay_factor` and `direct_tx_delay_factor` fields are populated
+/// (0 on legacy records = use defaults `0.5` and `0.2`).
+const RADIO_FLAG_TX_DELAYS_SET: u8 = 1 << 2;
+
+/// Bit 0: GPS logically enabled.
+const GPS_FLAG_ENABLED: u8 = 1 << 0;
+/// Bit 1: `gps_first_fix_timeout_secs` is populated (0 on legacy records = default 3600s).
+const GPS_FLAG_FIRST_FIX_SET: u8 = 1 << 1;
 
 #[derive(Clone, Copy)]
 struct SettingsRecord {
@@ -78,6 +96,19 @@ struct SettingsRecord {
     persist_messages: u8,
     /// Display timezone offset in decimal hours from UTC (`-12.0..=14.0`).
     tz_offset_hours: f32,
+    /// Inverted/extended radio flags (`RADIO_FLAG_*`).
+    radio_flags: u8,
+    interference_threshold: u8,
+    agc_reset_interval_4s: u8,
+    rx_delay_base: f32,
+    tx_delay_factor: f32,
+    direct_tx_delay_factor: f32,
+    adc_multiplier: f32,
+    ble_name: [u8; 32],
+    /// GPS persistence flags (`GPS_FLAG_*`).
+    gps_flags: u8,
+    gps_period_secs: u32,
+    gps_first_fix_timeout_secs: u32,
 }
 
 impl SettingsRecord {
@@ -118,6 +149,19 @@ impl SettingsRecord {
         buf[190] = self.persist_messages;
         // 191: _pad = 0
         buf[192..196].copy_from_slice(&self.tz_offset_hours.to_le_bytes());
+        buf[196] = self.radio_flags;
+        buf[197] = self.interference_threshold;
+        buf[198] = self.agc_reset_interval_4s;
+        // 199: _pad = 0
+        buf[200..204].copy_from_slice(&self.rx_delay_base.to_le_bytes());
+        buf[204..208].copy_from_slice(&self.tx_delay_factor.to_le_bytes());
+        buf[208..212].copy_from_slice(&self.direct_tx_delay_factor.to_le_bytes());
+        buf[212..216].copy_from_slice(&self.adc_multiplier.to_le_bytes());
+        buf[216..248].copy_from_slice(&self.ble_name);
+        buf[248] = self.gps_flags;
+        // 249..252: _pad = 0
+        buf[252..256].copy_from_slice(&self.gps_period_secs.to_le_bytes());
+        buf[256..260].copy_from_slice(&self.gps_first_fix_timeout_secs.to_le_bytes());
         buf
     }
 
@@ -166,6 +210,17 @@ impl SettingsRecord {
             display_refresh_interval_secs: u16::from_le_bytes(raw[188..190].try_into().ok()?),
             persist_messages: raw[190],
             tz_offset_hours: f32::from_le_bytes(raw[192..196].try_into().ok()?),
+            radio_flags: raw[196],
+            interference_threshold: raw[197],
+            agc_reset_interval_4s: raw[198],
+            rx_delay_base: f32::from_le_bytes(raw[200..204].try_into().ok()?),
+            tx_delay_factor: f32::from_le_bytes(raw[204..208].try_into().ok()?),
+            direct_tx_delay_factor: f32::from_le_bytes(raw[208..212].try_into().ok()?),
+            adc_multiplier: f32::from_le_bytes(raw[212..216].try_into().ok()?),
+            ble_name: raw[216..248].try_into().ok()?,
+            gps_flags: raw[248],
+            gps_period_secs: u32::from_le_bytes(raw[252..256].try_into().ok()?),
+            gps_first_fix_timeout_secs: u32::from_le_bytes(raw[256..260].try_into().ok()?),
         })
     }
 }
@@ -366,12 +421,11 @@ pub fn init_config(
     default_name: &str,
 ) -> (String<32>, Option<[u8; 64]>) {
     let mut flash = MappedAsyncFlash::new(reader, region.clone());
-    let mut sbuf = AlignedBuf::<SCRATCH_SIZE>::new();
-    let mut cbuf = AlignedBuf::<SCRATCH_SIZE>::new();
+    let mut buf = AlignedBuf::<SCRATCH_SIZE>::new();
 
     let (settings, channels, found) = util::block_on(async {
         let mut map = open(&mut flash, &region);
-        let settings = match map.fetch_item::<&[u8]>(&mut sbuf.0, &SETTINGS_KEY).await {
+        let settings = match map.fetch_item::<&[u8]>(&mut buf.0, &SETTINGS_KEY).await {
             Ok(Some(value)) => SettingsRecord::decode(value),
             _ => None,
         };
@@ -383,7 +437,7 @@ pub fn init_config(
         let mut found = [false; MAX_CHANNELS];
         for i in 0..MAX_CHANNELS {
             let key = CHANNEL_KEY_BASE + i as u16;
-            if let Ok(Some(value)) = map.fetch_item::<&[u8]>(&mut cbuf.0, &key).await {
+            if let Ok(Some(value)) = map.fetch_item::<&[u8]>(&mut buf.0, &key).await {
                 if let Some((present, ch)) = decode_channel_record(value) {
                     channels[i] = ch;
                     found[i] = present;
@@ -434,6 +488,36 @@ pub fn init_config(
             };
             s.rx_duty_cycle = cfg.rx_duty_cycle != 0;
             s.airtime_factor_tenths = cfg.airtime_factor_tenths.min(90);
+            s.rx_boosted_gain = cfg.radio_flags & RADIO_FLAG_RX_BOOST_DISABLED == 0;
+            s.cad_enabled = cfg.radio_flags & RADIO_FLAG_CAD_DISABLED == 0;
+            s.interference_threshold = cfg.interference_threshold;
+            s.agc_reset_interval_4s = cfg.agc_reset_interval_4s;
+            s.rx_delay_base = if cfg.rx_delay_base.is_finite()
+                && (0.0..=RX_DELAY_BASE_MAX).contains(&cfg.rx_delay_base)
+            {
+                cfg.rx_delay_base
+            } else {
+                0.0
+            };
+            if cfg.radio_flags & RADIO_FLAG_TX_DELAYS_SET != 0 {
+                s.tx_delay_factor = if cfg.tx_delay_factor.is_finite()
+                    && (0.0..=TX_DELAY_FACTOR_MAX).contains(&cfg.tx_delay_factor)
+                {
+                    cfg.tx_delay_factor
+                } else {
+                    DEFAULT_TX_DELAY_FACTOR
+                };
+                s.direct_tx_delay_factor = if cfg.direct_tx_delay_factor.is_finite()
+                    && (0.0..=TX_DELAY_FACTOR_MAX).contains(&cfg.direct_tx_delay_factor)
+                {
+                    cfg.direct_tx_delay_factor
+                } else {
+                    DEFAULT_DIRECT_TX_DELAY_FACTOR
+                };
+            } else {
+                s.tx_delay_factor = DEFAULT_TX_DELAY_FACTOR;
+                s.direct_tx_delay_factor = DEFAULT_DIRECT_TX_DELAY_FACTOR;
+            }
         });
 
         crate::state::AUTOADD_SETTINGS.lock(|a| {
@@ -449,6 +533,17 @@ pub fn init_config(
         crate::state::init_display_refresh_interval_secs(cfg.display_refresh_interval_secs);
         crate::state::init_persist_messages(cfg.persist_messages != 0);
         crate::state::set_tz_offset_hours(cfg.tz_offset_hours);
+        crate::state::set_adc_multiplier(cfg.adc_multiplier);
+        crate::state::set_ble_name(str_from_fixed(&cfg.ble_name));
+
+        let gps_enabled = cfg.gps_flags & GPS_FLAG_ENABLED != 0;
+        let first_fix_secs = if cfg.gps_flags & GPS_FLAG_FIRST_FIX_SET != 0 {
+            cfg.gps_first_fix_timeout_secs
+                .min(crate::gps::MAX_FIRST_FIX_TIMEOUT_SECS)
+        } else {
+            crate::gps::DEFAULT_FIRST_FIX_TIMEOUT_SECS
+        };
+        crate::gps::init_gps_config(gps_enabled, cfg.gps_period_secs, first_fix_secs);
 
         crate::state::update_prefs(|p| {
             p.scope_name = cfg.flood_scope_name;
@@ -487,6 +582,9 @@ pub fn init_config(
         crate::state::init_display_refresh_interval_secs(0);
         crate::state::init_persist_messages(false);
         crate::state::set_tz_offset_hours(0.0);
+        crate::state::set_adc_multiplier(0.0);
+        crate::state::set_ble_name("");
+        crate::gps::init_gps_config(false, 0, crate::gps::DEFAULT_FIRST_FIX_TIMEOUT_SECS);
         BLE_PIN.store(DEFAULT_BLE_PIN, core::sync::atomic::Ordering::Relaxed);
         let mut name = String::<32>::new();
         let _ = name.push_str(default_name);
@@ -500,24 +598,20 @@ pub fn init_config(
 
 fn assemble_settings() -> SettingsRecord {
     let callsign = NODE_CALLSIGN.lock(|c| fixed_str::<32>(c.borrow().as_str()));
+    let ble_name = crate::state::BLE_NAME.lock(|n| fixed_str::<32>(n.borrow().as_str()));
 
-    let (freq, tx, sf, bw, cr, is_rep, client_repeat, offgrid_home_freq, path_mode, rx_duty, af) =
-        crate::state::RADIO_SETTINGS.lock(|r| {
-            let s = r.borrow();
-            (
-                s.frequency_hz,
-                s.tx_power_dbm,
-                s.sf,
-                s.bw_khz,
-                s.cr,
-                s.is_repeater,
-                s.client_repeat,
-                s.offgrid_home_freq,
-                s.path_hash_mode,
-                s.rx_duty_cycle,
-                s.airtime_factor_tenths,
-            )
-        });
+    let radio = crate::state::RADIO_SETTINGS.lock(|r| *r.borrow());
+    let mut radio_flags = RADIO_FLAG_TX_DELAYS_SET;
+    if !radio.rx_boosted_gain {
+        radio_flags |= RADIO_FLAG_RX_BOOST_DISABLED;
+    }
+    if !radio.cad_enabled {
+        radio_flags |= RADIO_FLAG_CAD_DISABLED;
+    }
+    let mut gps_flags = GPS_FLAG_FIRST_FIX_SET;
+    if crate::gps::saved_gps_enabled() {
+        gps_flags |= GPS_FLAG_ENABLED;
+    }
 
     let (has_custom_key, custom_priv_key) = CUSTOM_PRIV_KEY.lock(|k| {
         if let Some(key) = *k.borrow() {
@@ -536,20 +630,20 @@ fn assemble_settings() -> SettingsRecord {
         callsign,
         custom_priv_key,
         has_custom_key,
-        is_repeater: if is_rep { 1 } else { 0 },
-        client_repeat: if client_repeat { 1 } else { 0 },
-        offgrid_home_freq,
-        radio_tx_power: tx,
-        radio_sf: sf,
-        radio_cr: cr,
-        path_hash_mode: path_mode,
+        is_repeater: if radio.is_repeater { 1 } else { 0 },
+        client_repeat: if radio.client_repeat { 1 } else { 0 },
+        offgrid_home_freq: radio.offgrid_home_freq,
+        radio_tx_power: radio.tx_power_dbm,
+        radio_sf: radio.sf,
+        radio_cr: radio.cr,
+        path_hash_mode: radio.path_hash_mode,
         autoadd_config: auto.config,
         autoadd_max_hops: auto.max_hops,
         manual_add_contacts: auto.manual_add_contacts,
         ui_disabled_flags: (if crate::state::leds_disabled() { 1 } else { 0 })
             | (if crate::state::buzzer_enabled() { 0 } else { 2 }),
-        rx_duty_cycle: if rx_duty { 1 } else { 0 },
-        airtime_factor_tenths: af,
+        rx_duty_cycle: if radio.rx_duty_cycle { 1 } else { 0 },
+        airtime_factor_tenths: radio.airtime_factor_tenths,
         flood_scope_name: prefs.scope_name,
         flood_scope_key: prefs.scope_key,
         advert_loc_policy: prefs.advert_loc_policy,
@@ -558,11 +652,22 @@ fn assemble_settings() -> SettingsRecord {
         telemetry_mode_env: prefs.telemetry_mode_env,
         multi_acks: prefs.multi_acks,
         ble_pin: BLE_PIN.load(core::sync::atomic::Ordering::Relaxed),
-        radio_freq_hz: freq,
-        radio_bw_khz: bw,
+        radio_freq_hz: radio.frequency_hz,
+        radio_bw_khz: radio.bw_khz,
         display_refresh_interval_secs: crate::state::display_refresh_interval_secs(),
         persist_messages: if crate::state::persist_messages() { 1 } else { 0 },
         tz_offset_hours: crate::state::tz_offset_hours(),
+        radio_flags,
+        interference_threshold: radio.interference_threshold,
+        agc_reset_interval_4s: radio.agc_reset_interval_4s,
+        rx_delay_base: radio.rx_delay_base,
+        tx_delay_factor: radio.tx_delay_factor,
+        direct_tx_delay_factor: radio.direct_tx_delay_factor,
+        adc_multiplier: crate::state::adc_multiplier(),
+        ble_name,
+        gps_flags,
+        gps_period_secs: crate::gps::gps_period_secs(),
+        gps_first_fix_timeout_secs: crate::gps::gps_first_fix_timeout_secs(),
     }
 }
 
@@ -623,10 +728,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn records_fit_the_scratch_buffer() {
-        assert!(SETTINGS_RECORD_SIZE <= SCRATCH_SIZE);
-        assert!(CHANNEL_RECORD_SIZE <= SCRATCH_SIZE);
-        assert_eq!(SETTINGS_RECORD_SIZE, 196);
+    fn record_sizes_match_layout() {
+        assert_eq!(SETTINGS_RECORD_SIZE, 260);
         assert_eq!(CHANNEL_RECORD_SIZE, 52);
     }
 
@@ -664,6 +767,17 @@ mod tests {
             display_refresh_interval_secs: 300,
             persist_messages: 1,
             tz_offset_hours: -3.5, // UTC-3:30
+            radio_flags: RADIO_FLAG_RX_BOOST_DISABLED | RADIO_FLAG_TX_DELAYS_SET,
+            interference_threshold: 14,
+            agc_reset_interval_4s: 15,
+            rx_delay_base: 1.5,
+            tx_delay_factor: 0.75,
+            direct_tx_delay_factor: 0.25,
+            adc_multiplier: 2.05,
+            ble_name: fixed_str::<32>("CustomBLE"),
+            gps_flags: GPS_FLAG_ENABLED | GPS_FLAG_FIRST_FIX_SET,
+            gps_period_secs: 900,
+            gps_first_fix_timeout_secs: 1800,
         };
         let bytes = rec.encode();
         assert_eq!(&bytes[0..4], &CONFIG_MAGIC.to_le_bytes());
@@ -673,6 +787,9 @@ mod tests {
         assert_eq!(bytes[190], 1);
         assert_eq!(bytes[191], 0);
         assert_eq!(&bytes[192..196], &(-3.5f32).to_le_bytes());
+        assert_eq!(bytes[248], GPS_FLAG_ENABLED | GPS_FLAG_FIRST_FIX_SET);
+        assert_eq!(&bytes[252..256], &900u32.to_le_bytes());
+        assert_eq!(&bytes[256..260], &1800u32.to_le_bytes());
 
         let decoded = SettingsRecord::decode(&bytes).expect("decode current");
         assert_eq!(decoded.offgrid_home_freq, 910_525_000);
@@ -682,6 +799,35 @@ mod tests {
         assert_eq!(decoded.display_refresh_interval_secs, 300);
         assert_eq!(decoded.persist_messages, 1);
         assert_eq!(decoded.tz_offset_hours, -3.5);
+        assert_eq!(
+            decoded.radio_flags,
+            RADIO_FLAG_RX_BOOST_DISABLED | RADIO_FLAG_TX_DELAYS_SET
+        );
+        assert_eq!(decoded.interference_threshold, 14);
+        assert_eq!(decoded.agc_reset_interval_4s, 15);
+        assert_eq!(decoded.rx_delay_base, 1.5);
+        assert_eq!(decoded.tx_delay_factor, 0.75);
+        assert_eq!(decoded.direct_tx_delay_factor, 0.25);
+        assert_eq!(decoded.adc_multiplier, 2.05);
+        assert_eq!(str_from_fixed(&decoded.ble_name), "CustomBLE");
+        assert_eq!(decoded.gps_flags, GPS_FLAG_ENABLED | GPS_FLAG_FIRST_FIX_SET);
+        assert_eq!(decoded.gps_period_secs, 900);
+        assert_eq!(decoded.gps_first_fix_timeout_secs, 1800);
+
+        // Legacy 248-byte records keep ble_name and zero-default GPS fields.
+        let legacy_248 = SettingsRecord::decode(&bytes[..248]).expect("decode 248B");
+        assert_eq!(str_from_fixed(&legacy_248.ble_name), "CustomBLE");
+        assert_eq!(legacy_248.gps_flags, 0);
+        assert_eq!(legacy_248.gps_period_secs, 0);
+        assert_eq!(legacy_248.gps_first_fix_timeout_secs, 0);
+
+        // Legacy 196-byte records keep tz_offset_hours and zero-default radio, ADC, and BLE name fields.
+        let legacy_196 = SettingsRecord::decode(&bytes[..196]).expect("decode 196B");
+        assert_eq!(legacy_196.tz_offset_hours, -3.5);
+        assert_eq!(legacy_196.radio_flags, 0);
+        assert_eq!(legacy_196.adc_multiplier, 0.0);
+        assert_eq!(str_from_fixed(&legacy_196.ble_name), "");
+        assert_eq!(legacy_196.gps_flags, 0);
 
         // Legacy 192-byte v1 records keep persist_messages and default tz_offset_hours to 0.0.
         let legacy_192 = SettingsRecord::decode(&bytes[..192]).expect("decode 192B v1");
@@ -696,6 +842,7 @@ mod tests {
         assert_eq!(legacy.display_refresh_interval_secs, 0);
         assert_eq!(legacy.persist_messages, 0);
         assert_eq!(legacy.tz_offset_hours, 0.0);
+        assert_eq!(legacy.radio_flags, 0);
 
         let ch = ChannelData {
             name: fixed_str::<32>("#mesh"),
@@ -706,5 +853,41 @@ mod tests {
         assert!(present);
         assert_eq!(ch_dec.name, ch.name);
         assert_eq!(ch_dec.secret, ch.secret);
+    }
+
+    #[test]
+    fn assemble_settings_ignores_transient_gps_on() {
+        let _guard = crate::state::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::gps::reset_for_test();
+
+        // User left GPS disabled, then triggered a one-shot acquisition (`gps once`).
+        crate::gps::init_gps_config(false, 0, crate::gps::DEFAULT_FIRST_FIX_TIMEOUT_SECS);
+        assert!(crate::gps::start_once(false).is_ok());
+        assert!(crate::gps::gps_enabled());
+        assert_eq!(assemble_settings().gps_flags & GPS_FLAG_ENABLED, 0);
+
+        // Hardware switch rising edge enables runtime GPS without changing saved preference.
+        crate::gps::reset_for_test();
+        crate::gps::init_gps_config(false, 0, crate::gps::DEFAULT_FIRST_FIX_TIMEOUT_SECS);
+        crate::gps::configure_hw_switch(true);
+        assert!(!crate::gps::poll_hw_switch(false, 1_000));
+        assert!(crate::gps::poll_hw_switch(true, 2_000));
+        assert!(crate::gps::gps_enabled());
+        assert_eq!(assemble_settings().gps_flags & GPS_FLAG_ENABLED, 0);
+
+        // Explicit enable persists GPS_FLAG_ENABLED, and power-off teardown preserves it
+        // while latching hardware off against concurrent switch/CLI re-enables.
+        crate::gps::set_gps_enabled(true);
+        assert_ne!(assemble_settings().gps_flags & GPS_FLAG_ENABLED, 0);
+        crate::gps::power_off();
+        assert!(!crate::gps::gps_enabled());
+        assert!(!crate::gps::want_hw_on());
+        assert_ne!(assemble_settings().gps_flags & GPS_FLAG_ENABLED, 0);
+        crate::gps::set_gps_enabled(true);
+        assert!(!crate::gps::want_hw_on());
+
+        crate::gps::reset_for_test();
     }
 }

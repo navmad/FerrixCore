@@ -1,6 +1,6 @@
 # Ferrix Feature & Command Guide
 
-Ferrix is a Rust (`no_std` + Embassy) **MeshCore v1.18** companion firmware for the **Elecrow ThinkNode M1** and **Seeed Wio Tracker L1 Pro** (nRF52840 + SX1262). It implements the standard MeshCore v1.18 over-the-air and companion protocol (BLE & USB) so it works out of the box with existing v1.18 companion apps.
+Ferrix is a Rust (`no_std` + Embassy) **MeshCore v1.19** companion firmware for the **Elecrow ThinkNode M1** and **Seeed Wio Tracker L1 Pro** (nRF52840 + SX1262). It implements the standard MeshCore v1.19 over-the-air and companion protocol (BLE & USB) so it works out of the box with existing v1.19 companion apps.
 
 This guide highlights **what is different in Ferrix compared to stock MeshCore** and documents the available CLI commands.
 
@@ -15,11 +15,12 @@ This guide highlights **what is different in Ferrix compared to stock MeshCore**
 | **Rust / Embassy Runtime** | Written in `no_std` Rust with static allocation (no heap) and build-time task-arena verification. |
 | **Storage Layout & Flash Wear** | Uses wear-leveled `sequential-storage` instead of LittleFS. Default profile stores config and BLE bonds in internal flash and contacts/adverts/messages in external 2 MB QSPI flash (probed read-only at boot); an `--features internal-storage` build profile avoids QSPI altogether. Config and contacts write only on actual changes. |
 | **Offline Message Persistence** | Unread inbox messages stay in RAM (256-entry FIFO) by default (`msg.persist off`) to avoid routine flash wear. Enabling `set msg.persist on` persists unread messages across reboots while skipping flash writes whenever BLE is connected and reconciling on disconnect or clean reboot. |
-| **3-Lane TX Scheduler** | Separates transmits into **Control** (DMs, ACKs, replies), **Flood** (4-slot airtime-adaptive calendar with deterministic per-node placement, over-the-air duplicate cancellation, and stale-flood eviction), and **Background** (adverts when idle). Duty-cycle budget is split 25% Control / 75% Flood, and Control can borrow unused Flood budget. |
-| **Starvation-Gated LBT / CAD** | Runs 4-symbol hardware CAD before transmit and defers TX while an incoming preamble is active. Holds full CAD sensitivity during normal bursts, relaxes `detPeak` only after 60 s of continuous starvation, and tightens back after clear checks. |
-| **Automatic Stuck-AGC Recovery** | Watches for a deaf/locked SX1262 receiver (prolonged RX silence + frozen idle half-dB RSSI readings) and automatically recalibrates and re-arms receive mode without rebooting (`stats-agc`, `agc-reset`). |
+| **3-Lane TX Scheduler & Delay Knobs** | Separates transmits into **Control** (DMs, ACKs, replies), **Flood** (4-slot airtime-adaptive calendar with deterministic per-node placement, over-the-air duplicate cancellation, and stale-flood eviction), and **Background** (adverts when idle), with a 25% Control / 75% Flood budget split where Control can borrow unused Flood budget. Standard `txdelay`, `direct.txdelay`, and `rxdelay` tune this scheduler rather than replacing it: `txdelay` scales auto flood slot width relative to `0.5` (preserving hash-placed slots and overhear-and-cancel; still overridden by `tx.slot`), `direct.txdelay` adds `airtime * direct.txdelay` holdoff on direct/TRACE relays in off-grid repeat mode, and `rxdelay > 0` adds SNR-scored delay anchoring flood slot assignment. |
+| **Starvation-Gated LBT / CAD & `int.thresh`** | `set cad on\|off` wraps Ferrix's 4-symbol hardware CAD before transmit (holding full CAD sensitivity during normal bursts, relaxing `detPeak` only after 60 s of continuous starvation, and tightening back after clear checks) rather than stock fixed CAD. `set int.thresh <0..255>` adds a pre-TX instantaneous RSSI check against Ferrix's live noise floor (`rssi > noise_floor + int.thresh`) without altering the noise-floor estimator. |
+| **Automatic Stuck-AGC Recovery vs. Periodic Reset** | `agc.reset.interval` selects between two mutually exclusive modes: `0` (default) runs Ferrix's automatic stuck-AGC watchdog (recalibrating and re-arming RX when prolonged silence + frozen idle half-dB RSSI readings are detected); `> 0` switches to periodic resets (in 4 s increments) and disables the watchdog (`stats-agc`, `agc-reset`). |
 | **Live Noise Floor Sampling** | Samples idle RSSI every 5 s in continuous RX so `stats-radio` and companion stats report live RF noise floor rather than a static value. |
 | **RX Duty-Cycle Sniff Mode** | Optional cancel-safe RX duty-cycle mode (`set rxduty on`) supporting SF7–12 (including 16-symbol preambles) with an inactivity watchdog. |
+| **Clean Peripheral Poweroff** | `poweroff` / `shutdown` signals GPS off, turns off display/backlight and LEDs, and puts the SX1262 into cold sleep before entering nRF52 System OFF via SoftDevice (wake via reset or power switch). |
 | **ECDH Shared-Secret Cache** | Caches X25519 peer shared secrets in a bounded 64-entry LRU table (computed outside critical sections so BLE and radio interrupts stay responsive), auto-invalidated on key change or contact removal. |
 | **Active-Contact Eviction Protection** | Refreshes a peer's `last_seen_epoch` in RAM on inbound DMs, PATHs, and confirmed ACKs without extra flash writes so active chat partners are not evicted when the contact table fills. |
 | **Immediate Request Pushes** | Delivers companion request response pushes (`0x85`–`0x8D`) immediately instead of buffering them behind a fixed delay, while keeping a 300 ms reply delay on inbound requests. |
@@ -34,7 +35,8 @@ This guide highlights **what is different in Ferrix compared to stock MeshCore**
 | **Supported Boards** | Currently supports **Elecrow ThinkNode M1** and **Seeed Wio Tracker L1 Pro** only. |
 | **Node Roles** | **Companion role only** (plus off-grid client repeat on allowed frequencies). Standalone repeater, room server, and sensor firmwares are not implemented. |
 | **Flash Compatibility** | Ferrix's `sequential-storage` layout is **incompatible with stock MeshCore LittleFS**. Switching between stock MeshCore and Ferrix requires a full flash erase — export your private key (`get prv.key`) first. Upgrades between Ferrix versions preserve identity, settings, and contacts. |
-| **Older Companion Apps** | Only protocol v3+ companion apps (targeting v1.18) are supported. |
+| **BLE Random PIN (`set pin 0`)** | Setting PIN `0` (via CLI `set pin 0` or companion `CMD_SET_DEVICE_PIN(0)`) currently resets to the default static PIN `123456` instead of generating a random on-screen PIN during pairing. |
+| **Older Companion Apps** | Only protocol v3+ companion apps (targeting v1.19) are supported. |
 | **BLE OTA Updates** | Wireless BLE OTA DFU (`start ota`) requires an OTAFIX-compatible bootloader; stock bootloaders use USB UF2 drag-and-drop or serial DFU. |
 
 ---
@@ -43,15 +45,18 @@ This guide highlights **what is different in Ferrix compared to stock MeshCore**
 
 Commands work over **USB serial** (plain text terminal) or from a companion app's CLI console (`CMD_RUN_CLI_COMMAND`). Commands marked *(Ferrix)* are Ferrix-specific extensions.
 
-### Device Info & Identity
+### Device Info, Identity & BLE
 
 | Command | Arguments | What it does |
 |---|---|---|
 | `help` | — | Prints a summary of available CLI commands. |
-| `ver` | — | Shows the running firmware version (e.g. `1.18.5-ferrix`). |
+| `ver` | — | Shows the running firmware version (e.g. `1.19.0-ferrix`). |
 | `board` | — | Shows the board model and hardware line. |
 | `get name` | — | Shows this node's callsign / display name. |
 | `set name <name>` | 1–31 printable ASCII chars (no `[ ] \ : , ? *`) | Sets this node's name and persists it. |
+| `get ble.name` | — | Shows the custom BLE advertising name, or the default `MeshCore-<name>`. |
+| `set ble.name [name]` | Valid name, or omit to reset | Sets a custom BLE advertising name (or resets to default when omitted); applies on next advertising restart or reboot. |
+| `set pin <pin>` | `0` or `100000`–`999999` | Sets the 6-digit BLE pairing PIN (`0` resets to default `123456`). |
 | `get role` | — | Shows the node role (`companion`). |
 | `get public.key` | — | Prints this node's 32-byte public key in hex. |
 | `get prv.key` | — | Prints this node's 64-byte expanded private key in hex (for backups). |
@@ -86,6 +91,13 @@ Commands work over **USB serial** (plain text terminal) or from a companion app'
 | `get sf` / `set sf <5..12>` | `5`–`12` | Gets or sets the LoRa spreading factor. |
 | `get cr` / `set cr <5..8>` | `5`–`8` (or `4/5`–`4/8`) | Gets or sets the LoRa coding rate. |
 | `get tx` / `set tx <-9..22>` | Integer dBm (`-9` to `22`) | Gets or sets the LoRa transmit power. |
+| `get radio.rxgain` / `set radio.rxgain <on\|off>` | `on`/`off` (default `on`) | Gets or toggles SX1262 boosted RX gain (`0x96` vs `0x94`). |
+| `get cad` / `set cad <on\|off>` | `on`/`off` (default `on`) | Gets or toggles Ferrix's adaptive pre-TX hardware CAD. |
+| `get int.thresh` / `set int.thresh <0..255>` | dB above noise floor (`0` = off) | Gets or sets the pre-TX RSSI interference threshold (`rssi > noise_floor + int.thresh` defers TX). |
+| `get agc.reset.interval` / `set agc.reset.interval <sec>` | `0`–`1020` s (rounded to 4 s steps; `0` = smart watchdog) | Selects Ferrix's automatic stuck-AGC watchdog (`0`) or periodic AGC resets (`> 0`). |
+| `get txdelay` / `set txdelay <0..2>` | Decimal (`0.0`–`2.0`, default `0.5`) | Scales Ferrix's auto flood TDMA slot width relative to `0.5` (unless `tx.slot` is set). |
+| `get direct.txdelay` / `set direct.txdelay <0..2>` | Decimal (`0.0`–`2.0`, default `0.2`) | Adds `airtime * direct.txdelay` holdoff on direct/TRACE relays in off-grid repeat mode. |
+| `get rxdelay` / `set rxdelay <0..20>` | Decimal (`0.0`–`20.0`, default `0.0`) | When `> 0`, adds SNR-scored delay before flood slot assignment. |
 | `get repeat` / `set repeat <on\|off>` | `on`/`off` | Gets or toggles off-grid client repeat mode on allowed frequencies. |
 | `get path.hash.mode` / `set path.hash.mode <0..2>` | `0` = 1-byte, `1` = 2-byte, `2` = 3-byte | Gets or sets the hop-hash size used in packet paths. |
 | `get af` / `set af <0..9>` | Decimal (`0.0`–`9.0`) | Gets or sets the airtime factor governing TX duty cycle. |
@@ -96,15 +108,24 @@ Commands work over **USB serial** (plain text terminal) or from a companion app'
 
 ### GPS & Location
 
+On ThinkNode M1, the physical GPS slide switch (`P1.01`) cuts L76K hardware power when OFF (preserving the saved `gps_on` setting) and blocks `gps once`; toggling it OFF → ON enables GPS in RAM. Cached coordinates and altitude from the last valid fix are retained across periodic sleep, `gps once` completion, and `gps off`.
+
 | Command | Arguments | What it does |
 |---|---|---|
-| `gps on` / `gps off` | — | Powers the onboard L76K GPS module on or off. |
-| `gps advert` | — | Shows the advert location policy (`none`, `share`, or `prefs`). |
-| `gps advert <mode>` | `none`, `share`, or `prefs` | Sets whether outgoing adverts omit location, share coordinates, or follow app preferences. |
+| `gps` | — | Shows GPS state (`on`/`off`, awake/sleeping, period, fix status). |
+| `gps on` / `gps off` | — | Enables or disables the onboard L76K GPS controller and persists `gps_on`. |
+| `gps once [-s]` | Optional `-s` to also sync RTC | Runs a one-shot GPS acquisition window and sleeps once a fix settles (or on timeout). |
+| `gps fix` | — | Prints the current/cached coordinates, altitude, satellites, and fix age. |
+| `gps period [dur]` | `0` (continuous) or duration (`s`/`m`/`h`/`d`) | Gets or sets the periodic wake interval between GPS fix windows (enables GPS when set). |
+| `gps firstfix [dur]` | `0` (no limit) or duration up to `24h` (`86400s`) | Gets or sets the per-window timeout before sleeping if no fix is acquired. |
+| `gps sync` | — | Requests an RTC time resync from the next valid NMEA timestamps. |
+| `gps fix_stats` | — | Prints fix acquisition statistics (attempts, successes, time-to-fix). |
+| `gps diag` | — | Prints low-level GNSS UART/NMEA parser diagnostics. |
+| `gps advert [mode]` / `get\|set advert.loc` | `none`, `share`, or `prefs` | Gets or sets whether outgoing adverts omit location, share coordinates, or follow app preferences. |
 | `get lat` / `set lat <deg>` | `-90.0` to `90.0` | Gets or sets static latitude for adverts. |
 | `get lon` / `set lon <deg>` | `-180.0` to `180.0` | Gets or sets static longitude for adverts. |
 
-### Clock, Display, Audio, LEDs & Storage
+### Clock, Battery, Display, Audio, LEDs & Storage
 
 | Command | Arguments | What it does |
 |---|---|---|
@@ -112,7 +133,8 @@ Commands work over **USB serial** (plain text terminal) or from a companion app'
 | `get tz.offset` / `set tz.offset <-12..14>` | Decimal hours from UTC (`-12` to `+14`, e.g. `-5`, `5.5`, `5.75`) | Gets or sets the display-only timezone offset for the on-device clock and inbox timestamps (default `0.0`). The RTC, `clock`, `time`, and protocol timestamps stay UTC. |
 | `clock sync` | — | Acknowledges a clock sync check (`OK`). |
 | `get battery` | — | Prints battery voltage (mV) and estimated percentage. |
-| `get sound` / `set sound <on\|off>` | `on`/`off` *(Ferrix)* | Gets or toggles the passive buzzer. |
+| `get adc.multiplier` / `set adc.multiplier <val>` | `0` (board default) or `0.0`–`10.0` | Gets or overrides the battery ADC voltage calibration multiplier. |
+| `get sound` / `set sound <on\|off>` | `on`/`off` (aliases: `get/set buzzer`) | Gets or toggles the passive buzzer. |
 | `get leds` / `set leds <on\|off>` | `on`/`off` *(Ferrix)* | Gets or toggles onboard status LEDs. |
 | `get refresh.interval` / `set refresh.interval <sec>` | `0` (on update) or `300`–`3600` s *(Ferrix)* | Gets or sets the periodic e-paper refresh interval (default 600 s). |
 | `get msg.persist` / `set msg.persist <on\|off>` | `on`/`off` *(Ferrix)* | Gets or toggles persisting unread inbox messages to flash across reboots (default `off`). |
@@ -140,6 +162,7 @@ All `stats-*` commands return compact single-line JSON.
 
 | Command | What it does |
 |---|---|
+| `poweroff` / `shutdown` | Flushes storage, cleanly shuts down GPS, display/backlight, LEDs, and SX1262 radio, and enters nRF52 System OFF (wake via reset/power switch). |
 | `reboot` | Flushes pending storage writes and restarts the device cleanly. |
 | `start dfu` | Flushes storage and reboots into the USB UF2/serial bootloader. |
 | `start ota` | Flushes storage and reboots into BLE OTA DFU mode (requires an OTAFIX bootloader). |

@@ -90,3 +90,18 @@ pub(crate) fn temp_get_quarters() -> Option<i32> {
     let ret = unsafe { raw::sd_temp_get(&mut temp) };
     (ret == raw::NRF_SUCCESS).then_some(temp)
 }
+
+/// Query the S140 SoftDevice Manager for whether the SoftDevice is currently enabled.
+pub(crate) fn softdevice_is_enabled() -> bool {
+    let mut enabled: u8 = 0;
+    // SAFETY: `enabled` is a valid aligned `u8` out-parameter for the synchronous
+    // SoftDevice Manager SVC, which is callable whether or not the SoftDevice is enabled.
+    let ret = unsafe { raw::sd_softdevice_is_enabled(&mut enabled) };
+    ret == raw::NRF_SUCCESS && enabled != 0
+}
+
+/// Enter nRF52840 System OFF through the SoftDevice SVC API.
+pub(crate) fn power_system_off() -> u32 {
+    // SAFETY: called right before halting on an explicit `poweroff`/`shutdown` command.
+    unsafe { raw::sd_power_system_off() }
+}

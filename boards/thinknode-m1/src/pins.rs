@@ -178,12 +178,15 @@ pub fn init(p: embassy_nrf::Peripherals) -> Pins {
     // --- GPS Pins ---
     let gps_standby = Output::new(p.P1_02, Level::Low, OutputDrive::Standard);
     let gps_reinit = Output::new(p.P1_05, Level::High, OutputDrive::Standard);
+    // Physical GPS slide switch on P1.01 (active HIGH).
+    let gps_switch = Input::new(p.P1_01, Pull::None);
 
     let gps = GnssPins {
         rx: p.P1_09.degrade(),
         tx: p.P1_08.degrade(),
         standby: gps_standby,
         reset: gps_reinit,
+        hw_switch: Some(gps_switch),
         timer1: p.TIMER1,
         ppi_ch0: p.PPI_CH0,
         ppi_ch1: p.PPI_CH1,

@@ -160,4 +160,12 @@ pub trait RadioKind {
     ) -> Result<(), RadioError> {
         Ok(())
     }
+
+    /// Return whether the last received explicit LoRa header indicated CRC enabled.
+    async fn rx_header_has_crc(&mut self) -> Result<bool, RadioError> {
+        Ok(true)
+    }
+
+    /// Update receiver boosted gain mode for subsequent RX/CAD/AGC-reset operations.
+    fn set_rx_boost(&mut self, _enabled: bool) {}
 }

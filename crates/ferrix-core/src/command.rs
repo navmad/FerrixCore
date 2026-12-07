@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use heapless::{String, Vec};
 
 /// Commands from the companion protocol to the board's mesh/radio loop.
@@ -79,6 +80,15 @@ pub enum UsbCommand {
 }
 
 pub static USB_COMMAND_CHANNEL: Channel<CriticalSectionRawMutex, UsbCommand, 8> = Channel::new();
+
+/// Out-of-band device power-off request handled by the main application task so
+/// `poweroff` can never fail on a full `USB_COMMAND_CHANNEL` or discard queued commands.
+pub static POWER_OFF_REQUESTED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Request a clean peripheral teardown and System OFF from any companion transport.
+pub fn request_power_off() {
+    POWER_OFF_REQUESTED.signal(());
+}
 
 /// Contact operation deferred out of the command handler so contact storage
 /// never runs inside the BLE/SoftDevice path.

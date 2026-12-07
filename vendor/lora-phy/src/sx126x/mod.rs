@@ -1176,6 +1176,26 @@ where
         // Re-assert retention list (idempotent).
         self.update_retention_list().await
     }
+
+    async fn rx_header_has_crc(&mut self) -> Result<bool, RadioError> {
+        let mut buf = [0u8; 1];
+        self.intf
+            .read(
+                &[
+                    OpCode::ReadRegister.value(),
+                    Register::LoRaHeaderCrc.addr1(),
+                    Register::LoRaHeaderCrc.addr2(),
+                    0x00u8,
+                ],
+                &mut buf,
+            )
+            .await?;
+        Ok((buf[0] & 0x10) != 0)
+    }
+
+    fn set_rx_boost(&mut self, enabled: bool) {
+        self.config.rx_boost = enabled;
+    }
 }
 
 #[cfg(test)]

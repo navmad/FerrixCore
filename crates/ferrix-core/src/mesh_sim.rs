@@ -771,4 +771,56 @@ mod tests {
             "a node with no matching send keeps relaying ACKs"
         );
     }
+
+    /// 11. `direct.txdelay` adds airtime-scaled holdoff to direct multi-hop
+    ///     relays without delaying originated transmissions, while end-to-end
+    ///     delivery and ACK confirmation still succeed.
+    #[test]
+    fn direct_txdelay_holds_direct_relays_without_breaking_delivery() {
+        let _guard = crate::state::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = crate::state::RADIO_SETTINGS.lock(|r| *r.borrow());
+
+        let run_with_factor = |factor: f32| {
+            crate::state::RADIO_SETTINGS.lock(|r| {
+                let mut s = r.borrow_mut();
+                s.sf = 10;
+                s.bw_khz = 125;
+                s.cr = 5;
+                s.direct_tx_delay_factor = factor;
+            });
+            let mut s = Sim::new();
+            let a = s.add_node("A", 1, false, 0);
+            let r = s.add_node("R", 3, true, 0);
+            let b = s.add_node("B", 2, false, 0);
+            s.link(a, r);
+            s.link(r, b);
+            s.set_path(a, b, &[r]);
+            s.set_path(b, a, &[r]);
+
+            let crc = s.send_dm(a, b, "direct holdoff", 0);
+            s.run();
+
+            assert_eq!(s.texts_at(b), ["direct holdoff"]);
+            assert_eq!(s.confirmations(a, crc), 1);
+            let a_tx = s.tx_by(a, PAYLOAD_TYPE_TXT_MSG)[0].at;
+            let r_dm_tx = s.tx_by(r, PAYLOAD_TYPE_TXT_MSG)[0].at;
+            let r_ack_tx = s.tx_by(r, PAYLOAD_TYPE_ACK)[0].at;
+            (a_tx, r_dm_tx, r_ack_tx)
+        };
+
+        let (a0, r_dm0, r_ack0) = run_with_factor(0.0);
+        let (a1, r_dm1, r_ack1) = run_with_factor(1.0);
+        crate::state::RADIO_SETTINGS.lock(|r| *r.borrow_mut() = saved);
+
+        assert_eq!(a0, 0);
+        assert_eq!(a1, 0, "originated DM must not be delayed by direct.txdelay");
+        assert!(
+            r_dm1 > r_dm0,
+            "direct DM relay should wait when direct.txdelay > 0 ({r_dm1} vs {r_dm0})"
+        );
+        assert!(
+            r_ack1 > r_ack0,
+            "direct ACK relay should wait when direct.txdelay > 0 ({r_ack1} vs {r_ack0})"
+        );
+    }
 }

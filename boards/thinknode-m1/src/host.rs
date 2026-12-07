@@ -11,6 +11,7 @@ pub use ferrix_nrf52::host::set_leds_disabled;
 pub static BOARD_HOST: NrfCompanionHost = NrfCompanionHost::new(
     "ThinkNode M1 (nRF52840, SX1262 LoRa)",
     cfg!(not(feature = "internal-storage")),
+    crate::BATTERY_ADC_SCALE,
 );
 
 /// Routing engine host backed by the shared state.
