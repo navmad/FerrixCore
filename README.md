@@ -33,7 +33,7 @@ Works out of the box with existing **MeshCore v1.19 companion apps** (iOS, Andro
 
 | Feature | What it means in practice |
 | :--- | :--- |
-| **Drop-in Companion Compatibility** | Reports standard `MeshCore` USB/protocol identifiers and `<version>-ferrix` (e.g. `1.19.0-ferrix`) so your existing MeshCore v1.19 apps connect without changes. |
+| **Drop-in Companion Compatibility** | Reports standard `MeshCore` USB/protocol identifiers and `<version>-ferrix` (e.g. `1.19.1-ferrix`) so your existing MeshCore v1.19 apps connect without changes. |
 | **Rich On-Device UI** | Read inbox messages, view neighbor radar and RSSI/SNR history, adjust TX power / RX duty / GPS / path hash, and start BLE OTA right from the board controls. |
 | **Auto Stuck-AGC Recovery** | Detects a deaf/locked SX1262 receiver and automatically recalibrates and re-arms RX without rebooting — plus live 5 s RF noise-floor sampling. |
 | **3-Lane TX Scheduler + Hardware CAD** | Separates **Control** (DMs/ACKs), **Flood**, and **Background** (adverts) with a protected 25% control reserve, 4-symbol starvation-gated LBT/CAD, and over-the-air duplicate cancellation. |
