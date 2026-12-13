@@ -11,7 +11,10 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, Timer};
 use ferrix_core::airtime::estimate_airtime_ms;
-use ferrix_core::command::{push_companion, UsbCommand, POWER_OFF_REQUESTED, USB_COMMAND_CHANNEL};
+use ferrix_core::command::{
+    push_companion, request_low_battery_power_off, PowerOffReason, UsbCommand, POWER_OFF_REQUESTED,
+    USB_COMMAND_CHANNEL,
+};
 use ferrix_core::companion::protocol::{self, CompanionNode};
 use ferrix_core::engine::{InboundAction, MeshEngine};
 use ferrix_core::state::*;
@@ -149,6 +152,10 @@ pub trait AppBoard {
     fn input_wake(&mut self);
     fn tick(&mut self, node: &CompanionNode<'_>, ui: &UiState, tick: u32);
     async fn sample_battery(&mut self) -> Option<u16>;
+    /// Returns `true` when external USB power is detected (suppresses low-battery auto-poweroff).
+    fn usb_powered(&self) -> bool {
+        false
+    }
     fn set_leds_disabled(&mut self, disabled: bool);
     /// Play a UI sound without blocking. Boards without a buzzer keep the default no-op.
     fn beep(&mut self, _sound: UiSound) {}
@@ -161,7 +168,7 @@ pub trait AppBoard {
         }
     }
     /// Shut down board peripherals (display, backlight, etc.) before System OFF.
-    async fn prepare_power_off(&mut self) {}
+    async fn prepare_power_off(&mut self, _node: &CompanionNode<'_>, _reason: PowerOffReason) {}
     /// Enter System OFF (lowest-power halt until external reset or power cycle).
     fn power_off(&mut self) -> ! {
         loop {
@@ -1265,6 +1272,7 @@ pub async fn run<B: AppBoard, R: LoraRadio>(
     let mut advert_epoch: u32 = 0;
     let mut last_snapshot = UiSnapshot::capture(board, node, msg_epoch, advert_epoch);
     let mut last_render_at = Instant::now();
+    let mut low_battery = ferrix_core::battery::LowBatteryMonitor::new();
 
     loop {
         // Keep the app node aligned with shared state changed by a transport
@@ -1325,7 +1333,7 @@ pub async fn run<B: AppBoard, R: LoraRadio>(
             board.prepare_ota_dfu(node, &ui).await;
             board.reboot_to_ota_dfu();
         }
-        Either4::Second(Either::Second(())) => {
+        Either4::Second(Either::Second(reason)) => {
             info!("Powering off...");
             // Apply any already-acknowledged commands queued before poweroff so
             // contacts or settings are flushed to flash rather than lost.
@@ -1343,7 +1351,7 @@ pub async fn run<B: AppBoard, R: LoraRadio>(
             ferrix_core::gps::power_off();
             board.set_led(false);
             crate::radio::request_power_off();
-            board.prepare_power_off().await;
+            board.prepare_power_off(node, reason).await;
             bump_app_heartbeat();
             let _ = ferrix_core::gps::wait_powered_off(Duration::from_millis(500)).await;
             bump_app_heartbeat();
@@ -1633,6 +1641,11 @@ pub async fn run<B: AppBoard, R: LoraRadio>(
                             node.battery_percentage,
                             ferrix_core::battery::millivolts_to_percentage(mv),
                         );
+                        if low_battery.update(mv, board.usb_powered()) {
+                            info!("Low battery cutoff ({} mV); powering off", mv);
+                            request_low_battery_power_off();
+                            continue;
+                        }
                     }
                 }
 

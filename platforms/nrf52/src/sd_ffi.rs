@@ -100,8 +100,17 @@ pub(crate) fn softdevice_is_enabled() -> bool {
     ret == raw::NRF_SUCCESS && enabled != 0
 }
 
+/// Query `POWER.USBREGSTATUS` through the SoftDevice SVC API when the
+/// SoftDevice owns `NRF_POWER`.
+pub(crate) fn power_usbregstatus_get() -> Option<u32> {
+    let mut status: u32 = 0;
+    // SAFETY: `status` is a valid aligned `u32` out-parameter for the synchronous SVC.
+    let ret = unsafe { raw::sd_power_usbregstatus_get(&mut status) };
+    (ret == raw::NRF_SUCCESS).then_some(status)
+}
+
 /// Enter nRF52840 System OFF through the SoftDevice SVC API.
 pub(crate) fn power_system_off() -> u32 {
-    // SAFETY: called right before halting on an explicit `poweroff`/`shutdown` command.
+    // SAFETY: called right before halting on a power-off request.
     unsafe { raw::sd_power_system_off() }
 }

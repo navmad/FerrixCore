@@ -172,6 +172,10 @@ impl AppBoard for WioApp {
         Some(mv)
     }
 
+    fn usb_powered(&self) -> bool {
+        ferrix_nrf52::startup::usb_vbus_present()
+    }
+
     fn set_leds_disabled(&mut self, disabled: bool) {
         crate::host::set_leds_disabled(disabled);
     }
@@ -202,7 +206,11 @@ impl AppBoard for WioApp {
         ferrix_nrf52::reset::reboot_to_bootloader_mode(ferrix_nrf52::reset::BootloaderMode::BleOta)
     }
 
-    async fn prepare_power_off(&mut self) {
+    async fn prepare_power_off(
+        &mut self,
+        _node: &CompanionNode<'_>,
+        _reason: ferrix_core::command::PowerOffReason,
+    ) {
         self.power.commit(false);
         if !self.has_display {
             return;

@@ -17,24 +17,42 @@ pub fn adc_raw_to_millivolts(raw: u16, scale_num: u32) -> u16 {
     mv.min(u16::MAX as u32) as u16
 }
 
-/// Single-cell LiPo open-circuit voltage table in 10% steps from 100% down to
-/// 0% (generic 3.7 V LiPo discharge curve, 4200..3300 mV).
-const OCV_TABLE_MV: [u16; 11] = [
+/// Filtered battery voltage threshold at or below which automatic low-battery
+/// shutdown triggers (safely above a single-cell LiPo hardware BMS cutoff).
+pub const LOW_BATTERY_SHUTDOWN_MV: u16 = 3150;
+
+/// Consecutive battery samples (sampled every 10 s -> 60 s sustained) below
+/// [`LOW_BATTERY_SHUTDOWN_MV`] required before entering System OFF.
+pub const LOW_BATTERY_SHUTDOWN_SAMPLES: u8 = 6;
+
+/// Single-cell LiPo open-circuit voltage table in 5% steps from 100% down to
+/// 0% (21-point 3.7 V LiPo discharge curve, 4200..3270 mV).
+const OCV_TABLE_MV: [u16; 21] = [
     4200, // 100%
+    4150, //  95%
     4110, //  90%
+    4080, //  85%
     4020, //  80%
+    3980, //  75%
     3950, //  70%
+    3910, //  65%
     3870, //  60%
+    3850, //  55%
     3840, //  50%
+    3820, //  45%
     3800, //  40%
-    3750, //  30%
-    3700, //  20%
-    3600, //  10%
-    3300, //   0%
+    3790, //  35%
+    3770, //  30%
+    3750, //  25%
+    3730, //  20%
+    3710, //  15%
+    3690, //  10%
+    3610, //   5%
+    3270, //   0%
 ];
 
 /// Convert millivolts to an estimated state-of-charge percentage using the
-/// 11-point LiPo OCV discharge curve.
+/// 21-point LiPo OCV discharge curve.
 pub fn millivolts_to_percentage(mv: u16) -> u8 {
     if mv == 0 || mv <= OCV_TABLE_MV[OCV_TABLE_MV.len() - 1] {
         return 0;
@@ -43,7 +61,7 @@ pub fn millivolts_to_percentage(mv: u16) -> u8 {
         return 100;
     }
 
-    let seg_pct = 10u32;
+    let seg_pct = 5u32;
     for i in 1..OCV_TABLE_MV.len() {
         if mv >= OCV_TABLE_MV[i] {
             let pct_low = 100u32 - (i as u32) * seg_pct;
@@ -88,6 +106,31 @@ impl BatteryMvFilter {
     }
 }
 
+/// Tracks consecutive low-battery samples to trigger automatic System OFF only
+/// on a sustained drop while running on battery power.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LowBatteryMonitor {
+    consecutive_low: u8,
+}
+
+impl LowBatteryMonitor {
+    pub const fn new() -> Self {
+        Self { consecutive_low: 0 }
+    }
+
+    /// Record one filtered battery reading (`mv`) and whether USB VBUS power
+    /// is present. Returns `true` once `mv <= LOW_BATTERY_SHUTDOWN_MV` holds
+    /// for [`LOW_BATTERY_SHUTDOWN_SAMPLES`] consecutive readings off USB power.
+    pub fn update(&mut self, mv: u16, usb_powered: bool) -> bool {
+        if usb_powered || mv < MIN_PLAUSIBLE_BATTERY_MV || mv > LOW_BATTERY_SHUTDOWN_MV {
+            self.consecutive_low = 0;
+            return false;
+        }
+        self.consecutive_low = self.consecutive_low.saturating_add(1);
+        self.consecutive_low >= LOW_BATTERY_SHUTDOWN_SAMPLES
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,10 +156,57 @@ mod tests {
         assert_eq!(millivolts_to_percentage(0), 0);
         assert_eq!(millivolts_to_percentage(4250), 100);
         assert_eq!(millivolts_to_percentage(4200), 100);
+        assert_eq!(millivolts_to_percentage(4150), 95);
         assert_eq!(millivolts_to_percentage(4000), 77);
         assert_eq!(millivolts_to_percentage(3840), 50);
-        assert_eq!(millivolts_to_percentage(3300), 0);
+        assert_eq!(millivolts_to_percentage(3770), 30);
+        assert_eq!(millivolts_to_percentage(3690), 10);
+        assert_eq!(millivolts_to_percentage(3610), 5);
+        assert_eq!(millivolts_to_percentage(3270), 0);
         assert_eq!(millivolts_to_percentage(3200), 0);
+
+        // Verify strictly decreasing knots and monotonic percentage across the full range.
+        for pair in OCV_TABLE_MV.windows(2) {
+            assert!(pair[0] > pair[1], "OCV table must be strictly decreasing");
+        }
+        for (idx, &mv) in OCV_TABLE_MV.iter().enumerate() {
+            let expected = (100 - idx * 5) as u8;
+            assert_eq!(millivolts_to_percentage(mv), expected, "knot {mv} mV");
+        }
+        let mut prev = 0u8;
+        for mv in 3200..=4250 {
+            let pct = millivolts_to_percentage(mv);
+            assert!(pct >= prev, "non-monotonic at {mv} mV: {pct} < {prev}");
+            prev = pct;
+        }
+    }
+
+    #[test]
+    fn low_battery_monitor_requires_sustained_drop_off_usb() {
+        let mut mon = LowBatteryMonitor::new();
+
+        // Five consecutive low readings are not enough yet.
+        for _ in 0..(LOW_BATTERY_SHUTDOWN_SAMPLES - 1) {
+            assert!(!mon.update(LOW_BATTERY_SHUTDOWN_MV, false));
+        }
+        // A single recovery above threshold resets the debounce window.
+        assert!(!mon.update(LOW_BATTERY_SHUTDOWN_MV + 1, false));
+        for _ in 0..(LOW_BATTERY_SHUTDOWN_SAMPLES - 1) {
+            assert!(!mon.update(3050, false));
+        }
+        // Plugging in USB suppresses shutdown and resets the counter.
+        assert!(!mon.update(2950, true));
+        assert!(!mon.update(3050, false));
+
+        // Implausible / no-battery readings never trigger shutdown and reset the counter.
+        assert!(!mon.update(0, false));
+        assert!(!mon.update(MIN_PLAUSIBLE_BATTERY_MV - 1, false));
+
+        // Six consecutive low readings on battery trigger shutdown.
+        for _ in 0..(LOW_BATTERY_SHUTDOWN_SAMPLES - 1) {
+            assert!(!mon.update(LOW_BATTERY_SHUTDOWN_MV, false));
+        }
+        assert!(mon.update(LOW_BATTERY_SHUTDOWN_MV, false));
     }
 
     #[test]

@@ -165,6 +165,18 @@ pub fn reset_reason() -> u32 {
     pac::POWER.resetreas().read().0
 }
 
+/// Returns `true` when USB VBUS power is detected (`POWER.USBREGSTATUS.VBUSDETECT`).
+///
+/// Uses `sd_power_usbregstatus_get` when the S140 SoftDevice is active, or
+/// reads `NRF_POWER->USBREGSTATUS` directly when the SoftDevice is disabled.
+pub fn usb_vbus_present() -> bool {
+    if crate::sd_ffi::softdevice_is_enabled() {
+        crate::sd_ffi::power_usbregstatus_get().is_some_and(|status| (status & 1) != 0)
+    } else {
+        pac::POWER.usbregstatus().read().vbusdetect()
+    }
+}
+
 /// Read the nRF52840 die temperature in `0.1 °C` units (`i16`) for Cayenne LPP
 /// temperature telemetry (`LPP_TEMPERATURE = 0x67`).
 ///

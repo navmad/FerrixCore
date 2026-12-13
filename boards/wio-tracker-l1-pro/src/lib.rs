@@ -252,12 +252,15 @@ impl CompanionBoard for WioTrackerBoard {
             .unwrap();
 
         // Battery ADC: AIN7 (P0.31) behind the 2:1 divider enabled by P0.04.
+        let mut bat_channel = saadc::ChannelConfig::single_ended(bat_adc_pin);
+        bat_channel.time = saadc::Time::_20US;
         let mut battery_adc = saadc::Saadc::new(
             saadc,
             BoardIrqs,
             saadc::Config::default(),
-            [saadc::ChannelConfig::single_ended(bat_adc_pin)],
+            [bat_channel],
         );
+        battery_adc.calibrate().await;
 
         // Let the divider settle, then take an averaged sample before the
         // companion/display start so a freshly booted device never reports

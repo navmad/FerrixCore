@@ -80,13 +80,27 @@ pub enum UsbCommand {
 
 pub static USB_COMMAND_CHANNEL: Channel<CriticalSectionRawMutex, UsbCommand, 8> = Channel::new();
 
+/// Why a clean device power-off was requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerOffReason {
+    /// Explicit user/CLI `poweroff` or `shutdown`.
+    Manual,
+    /// Sustained battery voltage at or below the low-battery protection cutoff.
+    LowBattery,
+}
+
 /// Out-of-band device power-off request handled by the main application task so
 /// `poweroff` can never fail on a full `USB_COMMAND_CHANNEL` or discard queued commands.
-pub static POWER_OFF_REQUESTED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub static POWER_OFF_REQUESTED: Signal<CriticalSectionRawMutex, PowerOffReason> = Signal::new();
 
 /// Request a clean peripheral teardown and System OFF from any companion transport.
 pub fn request_power_off() {
-    POWER_OFF_REQUESTED.signal(());
+    POWER_OFF_REQUESTED.signal(PowerOffReason::Manual);
+}
+
+/// Request a clean peripheral teardown and System OFF due to critically low battery.
+pub fn request_low_battery_power_off() {
+    POWER_OFF_REQUESTED.signal(PowerOffReason::LowBattery);
 }
 
 /// Contact operation deferred out of the command handler so contact storage
