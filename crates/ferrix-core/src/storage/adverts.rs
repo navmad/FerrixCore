@@ -264,6 +264,9 @@ mod tests {
 
     #[test]
     fn pending_blob_is_remembered() {
+        let _guard = crate::state::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         forget(&[7u8; 32]);
         remember(&[7u8; 32], &[1, 2, 3]);
         assert!(has_blob(&[7u8; 32]));

@@ -588,6 +588,9 @@ mod tests {
 
     #[test]
     fn bond_table_and_record_roundtrip() {
+        let _guard = crate::state::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         clear();
 
         let bond = sample();
@@ -625,6 +628,9 @@ mod tests {
 
     #[test]
     fn rebond_replaces_the_previous_slot() {
+        let _guard = crate::state::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         clear();
 
         let mut first = sample();

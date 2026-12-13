@@ -341,6 +341,9 @@ mod tests {
 
     #[test]
     fn sync_next_message_preserves_frames_above_200_bytes() {
+        let _guard = crate::state::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut sender = String::<32>::new();
         for _ in 0..32 {
             let _ = sender.push('S');
