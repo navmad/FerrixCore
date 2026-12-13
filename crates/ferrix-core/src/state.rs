@@ -5,7 +5,7 @@
 //! board/application coupling without changing behavior.
 
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
@@ -583,12 +583,12 @@ pub fn flood_scope_default() -> Option<[u8; 16]> {
     non_zero_key(&prefs().scope_key)
 }
 
-/// Advert position after applying the location policy.
-pub fn advert_location(lat: f32, lon: f32) -> (f32, f32) {
+/// Advert position in `1e-6` degrees after applying the location policy.
+pub fn advert_location_e6() -> (i32, i32) {
     if prefs().advert_loc_policy == 0 {
-        (0.0, 0.0)
+        (0, 0)
     } else {
-        (lat, lon)
+        advert_lat_lon_e6()
     }
 }
 
@@ -702,6 +702,10 @@ pub fn take_agc_reset_request() -> bool {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpsState {
     pub fix: bool,
+    /// True while the GNSS receiver is actively producing a live fix (false when cached during sleep/off).
+    pub live: bool,
+    /// GSA fix mode: `0` = unknown, `2` = 2D, `3` = 3D.
+    pub fix_mode: u8,
     pub latitude: f32,
     pub longitude: f32,
     pub satellites: u8,
@@ -709,6 +713,8 @@ pub struct GpsState {
     pub altitude_m: f32,
     pub speed_knots: f32,
     pub course_deg: f32,
+    /// Milliseconds since boot when the current fix was acquired (`0` if none).
+    pub fix_at_ms: u64,
     /// Milliseconds since boot when the last valid NMEA sentence was parsed.
     pub last_update_ms: u64,
 }
@@ -716,6 +722,8 @@ pub struct GpsState {
 pub static GPS_STATE: Mutex<SharedRawMutex, RefCell<GpsState>> =
     Mutex::new(RefCell::new(GpsState {
         fix: false,
+        live: false,
+        fix_mode: 0,
         latitude: 0.0,
         longitude: 0.0,
         satellites: 0,
@@ -723,6 +731,7 @@ pub static GPS_STATE: Mutex<SharedRawMutex, RefCell<GpsState>> =
         altitude_m: 0.0,
         speed_knots: 0.0,
         course_deg: 0.0,
+        fix_at_ms: 0,
         last_update_ms: 0,
     }));
 
@@ -738,20 +747,52 @@ pub fn clear_gps_state() {
     update_gps_state(GpsState::default());
 }
 
-/// Shared configured/last-known node position in `1e-6` degrees.
-static NODE_ADVERT_LAT_E6: AtomicI32 = AtomicI32::new(0);
-static NODE_ADVERT_LON_E6: AtomicI32 = AtomicI32::new(0);
+/// Convert decimal degrees to rounded `1e-6` degree units.
+pub fn deg_to_e6(deg: f32) -> i32 {
+    if !deg.is_finite() {
+        return 0;
+    }
+    let scaled = deg * 1_000_000.0;
+    if scaled >= 0.0 {
+        (scaled + 0.5) as i32
+    } else {
+        (scaled - 0.5) as i32
+    }
+}
+
+/// Shared node position in `1e-6` degrees (updated by live GPS fixes and manual set commands).
+static NODE_ADVERT_LAT_LON_E6: Mutex<SharedRawMutex, RefCell<(i32, i32)>> =
+    Mutex::new(RefCell::new((0, 0)));
 
 pub fn set_advert_lat_lon_e6(lat: i32, lon: i32) {
-    NODE_ADVERT_LAT_E6.store(lat, Ordering::Relaxed);
-    NODE_ADVERT_LON_E6.store(lon, Ordering::Relaxed);
+    NODE_ADVERT_LAT_LON_E6.lock(|p| {
+        *p.borrow_mut() = (
+            lat.clamp(-90_000_000, 90_000_000),
+            lon.clamp(-180_000_000, 180_000_000),
+        );
+    });
+}
+
+pub fn set_advert_lat_e6(lat: i32) {
+    NODE_ADVERT_LAT_LON_E6.lock(|p| {
+        p.borrow_mut().0 = lat.clamp(-90_000_000, 90_000_000);
+    });
+}
+
+pub fn set_advert_lon_e6(lon: i32) {
+    NODE_ADVERT_LAT_LON_E6.lock(|p| {
+        p.borrow_mut().1 = lon.clamp(-180_000_000, 180_000_000);
+    });
 }
 
 pub fn advert_lat_lon_e6() -> (i32, i32) {
-    (
-        NODE_ADVERT_LAT_E6.load(Ordering::Relaxed),
-        NODE_ADVERT_LON_E6.load(Ordering::Relaxed),
-    )
+    NODE_ADVERT_LAT_LON_E6.lock(|p| *p.borrow())
+}
+
+/// Shared node position in decimal degrees.
+pub fn advert_lat_lon() -> (f32, f32) {
+    let (lat_e6, lon_e6) = advert_lat_lon_e6();
+    (lat_e6 as f32 / 1_000_000.0, lon_e6 as f32 / 1_000_000.0)
 }
 
 /// Main application loop heartbeat, checked by the watchdog supervisor.

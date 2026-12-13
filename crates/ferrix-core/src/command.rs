@@ -20,7 +20,6 @@ pub enum UsbCommand {
     SetPrivateKey([u8; 64]),
     SetTime(u64),
     TriggerAdvert { flood: bool },
-    SetAdvertLatLon { lat: i32, lon: i32 },
     SetAutoAddConfig { config: u8, max_hops: u8 },
     SendGroupText {
         channel_idx: u8,
