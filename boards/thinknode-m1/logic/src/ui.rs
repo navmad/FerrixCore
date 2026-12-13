@@ -775,6 +775,36 @@ pub fn render_ota_dfu(node: &CompanionNode<'_>, fb: &mut EpdFrameBuffer) {
     draw_mesh_glyph(fb, 100, 174, 12);
 }
 
+/// Full-screen notice painted before System OFF on automatic low-battery cutoff.
+pub fn render_low_battery(node: &CompanionNode<'_>, fb: &mut EpdFrameBuffer) {
+    let small = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
+    let title = MonoTextStyle::new(&FONT_9X15_BOLD, BinaryColor::On);
+
+    fb.clear();
+    draw_top_bar(node, fb, small, title);
+    draw_separator(fb, SEPARATOR_Y);
+
+    let heading = "LOW BATTERY";
+    let hx = ((DISP_W - text_width(heading, TITLE_W)) / 2).max(0);
+    draw_text(fb, heading, hx, 58, title);
+    draw_separator(fb, 70);
+
+    draw_battery(fb, 0, (DISP_W - 36) / 2, 82);
+
+    draw_centered(fb, "Powered off to protect", 116, small);
+    draw_centered(fb, "the battery", 130, small);
+
+    let mut volt: String<16> = String::new();
+    let _ = write!(
+        volt,
+        "{}.{:02} V",
+        node.battery_millivolts / 1000,
+        (node.battery_millivolts % 1000) / 10
+    );
+    draw_centered(fb, volt.as_str(), 154, small);
+    draw_centered(fb, "Charge via USB to wake", 180, small);
+}
+
 /// Page render entry point.
 pub fn render_dashboard(
     node: &CompanionNode<'_>,
@@ -894,5 +924,34 @@ mod tests {
             let r2 = (c as i32).pow(2) + (s as i32).pow(2);
             assert!((r2 - 256 * 256).abs() < 512, "({c},{s}) r2={r2}");
         }
+    }
+
+    #[test]
+    fn render_low_battery_paints_notice_without_panicking() {
+        struct DummyHost;
+        impl ferrix_core::companion::protocol::CompanionHost for DummyHost {
+            fn battery_millivolts(&self) -> u16 {
+                3120
+            }
+            fn set_callsign(&self, _name: &str) {}
+            fn set_custom_priv_key(&self, _key: [u8; 64]) {}
+            fn set_path_hash_mode(&self, _mode: u8) {}
+            fn request_save_config(&self) {}
+            fn request_radio_config(&self) {}
+            fn request_factory_reset(&self) {}
+            fn queue_consume_now(&self) {}
+            fn advert_remember(&self, _pub_key: &[u8; 32], _payload: &[u8]) {}
+            fn reboot(&self) -> ! {
+                panic!("reboot in host test")
+            }
+        }
+        let mut node = CompanionNode::new("d1nk4n", "ThinkNode M1", 0, [1; 32], [2; 64], &DummyHost);
+        node.battery_millivolts = 3120;
+        node.battery_percentage = 0;
+        let mut fb = EpdFrameBuffer::new();
+        render_low_battery(&node, &mut fb);
+        assert!(any_black_in_rows(&fb, 45, 70), "missing LOW BATTERY heading");
+        assert!(any_black_in_rows(&fb, 80, 100), "missing empty battery icon");
+        assert!(any_black_in_rows(&fb, 105, 190), "missing notice text");
     }
 }

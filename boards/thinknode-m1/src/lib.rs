@@ -276,12 +276,15 @@ impl CompanionBoard for ThinkNodeBoard {
             .unwrap();
 
         // Battery ADC: ThinkNode M1 AIN2 (P0.04), 150K+150K divider (2:1).
+        let mut bat_channel = saadc::ChannelConfig::single_ended(bat_adc_pin);
+        bat_channel.time = saadc::Time::_20US;
         let mut battery_adc = saadc::Saadc::new(
             saadc,
             BoardIrqs,
             saadc::Config::default(),
-            [saadc::ChannelConfig::single_ended(bat_adc_pin)],
+            [bat_channel],
         );
+        battery_adc.calibrate().await;
 
         // Take an averaged sample before the companion/display start so a
         // freshly booted device never reports 0 mV or single-sample ADC noise.

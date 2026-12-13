@@ -186,6 +186,10 @@ impl AppBoard for ThinkNodeApp {
         Some(mv)
     }
 
+    fn usb_powered(&self) -> bool {
+        ferrix_nrf52::startup::usb_vbus_present()
+    }
+
     fn set_leds_disabled(&mut self, disabled: bool) {
         crate::host::set_leds_disabled(disabled);
     }
@@ -222,7 +226,11 @@ impl AppBoard for ThinkNodeApp {
         ferrix_nrf52::reset::reboot_to_bootloader_mode(ferrix_nrf52::reset::BootloaderMode::BleOta)
     }
 
-    async fn prepare_power_off(&mut self) {
+    async fn prepare_power_off(
+        &mut self,
+        node: &CompanionNode<'_>,
+        reason: ferrix_core::command::PowerOffReason,
+    ) {
         self.power.sleep();
         self.set_backlight(false);
         if !self.has_display {
@@ -238,8 +246,35 @@ impl AppBoard for ThinkNodeApp {
                 self.fb = Some(fb);
             }
         }
+        ferrix_core::state::bump_app_heartbeat();
         if self.fb.is_some() {
             while DISPLAY_CMD.try_receive().is_ok() {}
+        }
+        if reason == ferrix_core::command::PowerOffReason::LowBattery {
+            if let Some(fb) = self.fb.take() {
+                crate::display::ui::render_low_battery(node, fb);
+                if embassy_time::with_timeout(
+                    embassy_time::Duration::from_millis(500),
+                    DISPLAY_CMD.send(DisplayCmd::Flush {
+                        fb,
+                        full: true,
+                        sleep_after: true,
+                    }),
+                )
+                .await
+                .is_ok()
+                {
+                    if let Ok(fb) = embassy_time::with_timeout(
+                        embassy_time::Duration::from_secs(5),
+                        DISPLAY_RETURN.receive(),
+                    )
+                    .await
+                    {
+                        self.fb = Some(fb);
+                    }
+                }
+                ferrix_core::state::bump_app_heartbeat();
+            }
         }
         crate::display::DISPLAY_SLEEP_ACK.reset();
         if embassy_time::with_timeout(
